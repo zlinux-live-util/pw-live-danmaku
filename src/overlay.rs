@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use cpui::{
-    App, Bitmap, Color, Context, FontSet, FontSpec, GenericFamily, Offscreen, Place, Rect,
-    RichTextUi, Theme, Ui,
+    App, Bitmap, Color, Context, FontSet, FontSpec, GenericFamily, Offscreen, Place, RichTextUi,
+    Theme, Ui,
 };
 use image::DynamicImage;
 
@@ -44,6 +44,7 @@ const AVATAR_PLACEHOLDER: Color = Color::hex(0x8c949e);
 #[derive(Clone)]
 pub struct OverlayTokens {
     pub font: String,
+    pub font_files: Vec<String>,
     pub font_body: f64,
     pub font_user: f64,
     pub font_card_name: f64,
@@ -54,6 +55,7 @@ impl Default for OverlayTokens {
     fn default() -> Self {
         Self {
             font: "Noto Sans CJK SC,Sarasa Mono CL,DejaVu Sans,sans-serif".into(),
+            font_files: Vec::new(),
             font_body: 28.0,
             font_user: 28.0,
             font_card_name: 30.0,
@@ -87,6 +89,12 @@ impl OverlayRenderer {
                 continue;
             }
             fonts.ui.push(font_spec(name));
+        }
+        for path in &tokens.font_files {
+            let path = path.trim();
+            if !path.is_empty() {
+                fonts.ui.push(FontSpec::Path(path.into()));
+            }
         }
         let target = Offscreen::with_fonts(width as f32, height as f32, 1.0, &fonts)
             .map_err(|e| anyhow!("cannot create cpui offscreen target: {e}"))?
@@ -232,6 +240,7 @@ impl App for OverlayApp {
         let tok = &self.tok;
         let images = &self.images;
         let pinned = &self.pinned;
+        let messages = &self.messages;
         let now = self.now;
         let body = (tok.font_body as f32).max(1.0);
 
@@ -239,13 +248,15 @@ impl App for OverlayApp {
         // clipped above the top edge by the bottom-aligned container.
         let min_row = (body + ROW_GAP).max(1.0);
         let max_rows = ((h / min_row).ceil() as usize).max(1) + 2;
-        let mut rows: Vec<&Message> = Vec::with_capacity(max_rows);
-        for m in self.messages.iter().rev() {
+        let mut selected = 0usize;
+        let mut start = messages.len();
+        for (i, m) in messages.iter().enumerate().rev() {
             if m.kind == MsgKind::Paid {
                 continue;
             }
-            rows.push(m);
-            if rows.len() >= max_rows {
+            start = i;
+            selected += 1;
+            if selected >= max_rows {
                 break;
             }
         }
@@ -258,7 +269,7 @@ impl App for OverlayApp {
             .pb(ROW_GAP)
             .overflow_hidden()
             .children(|ui| {
-                for m in rows.into_iter().rev() {
+                for m in messages[start..].iter().filter(|m| m.kind != MsgKind::Paid) {
                     draw_chat_row(ui, w, tok, images, m);
                 }
             });
@@ -338,14 +349,10 @@ fn draw_plain_row(ui: &mut Ui<'_>, w: f32, tok: &OverlayTokens, images: &ImageCa
                 if let Some(bitmap) = images.get(&m.avatar_url) {
                     ui.avatar(&m.user).image(bitmap).size(avatar_box);
                 } else {
-                    ui.canvas(avatar_box, avatar_box).paint(|p| {
-                        let (cw, ch) = p.size();
-                        p.rounded(
-                            Rect::new(0.0, 0.0, cw, ch),
-                            cw.min(ch) / 2.0,
-                            AVATAR_PLACEHOLDER,
-                        );
-                    });
+                    ui.stack()
+                        .size(avatar_box, avatar_box)
+                        .rounded_full()
+                        .bg(AVATAR_PLACEHOLDER);
                 }
             }
             ui.rich_text::<()>(|t| emit_row_runs(t, m))
@@ -356,17 +363,6 @@ fn draw_plain_row(ui: &mut Ui<'_>, w: f32, tok: &OverlayTokens, images: &ImageCa
 }
 
 fn draw_card(ui: &mut Ui<'_>, w: f32, tok: &OverlayTokens, m: &Message, bg: Color, alpha: f32) {
-    let mut lines: Vec<(String, f32)> = Vec::new();
-    if !m.user.is_empty() {
-        lines.push((m.user.clone(), tok.font_card_name as f32));
-    }
-    if !m.amount.is_empty() {
-        lines.push((m.amount.clone(), tok.font_card_amount as f32));
-    }
-    let body = m.plain_text();
-    if !body.is_empty() {
-        lines.push((body, tok.font_body as f32));
-    }
     let card = ui
         .column()
         .w(w)
@@ -381,12 +377,30 @@ fn draw_card(ui: &mut Ui<'_>, w: f32, tok: &OverlayTokens, m: &Message, bg: Colo
         card
     };
     card.children(|ui| {
-        for (text, size) in lines {
-            ui.text(text)
-                .text_size(size)
+        if !m.user.is_empty() {
+            ui.text(&m.user)
+                .text_size(tok.font_card_name as f32)
                 .font_bold()
                 .text_color(TEXT_COLOR)
                 .w_fill();
+        }
+        if !m.amount.is_empty() {
+            ui.text(&m.amount)
+                .text_size(tok.font_card_amount as f32)
+                .font_bold()
+                .text_color(TEXT_COLOR)
+                .w_fill();
+        }
+        if m.parts.iter().any(|f| !f.text.is_empty()) {
+            ui.rich_text::<()>(|t| {
+                for f in &m.parts {
+                    if !f.text.is_empty() {
+                        push_run(t, &f.text, TEXT_COLOR);
+                    }
+                }
+            })
+            .w_fill()
+            .text_size(tok.font_body as f32);
         }
     });
 }
@@ -441,18 +455,29 @@ fn emit_row_runs(t: &mut RichTextUi<'_, '_, ()>, m: &Message) {
             push_run(t, name, GIFT_NAME);
             if m.count > 1 {
                 push_run(t, " ", TEXT_COLOR);
-                push_run(t, format!("×{}", m.count), GIFT_VERB);
+                push_run(t, format_args!("×{}", m.count), GIFT_VERB);
             }
         }
         MsgKind::Like | MsgKind::Follow | MsgKind::Share | MsgKind::Entry => {
-            push_run(t, format!("{} {}", m.user, m.plain_text()), color);
+            push_run(t, &m.user, color);
+            push_run(t, " ", color);
+            for f in &m.parts {
+                if !f.text.is_empty() {
+                    push_run(t, &f.text, color);
+                }
+            }
         }
         MsgKind::Paid => {
             push_run(t, &m.user, TEXT_COLOR);
-            push_run(t, format!(": {}", m.plain_text()), TEXT_COLOR);
+            push_run(t, ": ", TEXT_COLOR);
+            for f in &m.parts {
+                if !f.text.is_empty() {
+                    push_run(t, &f.text, TEXT_COLOR);
+                }
+            }
         }
         _ => {
-            push_run(t, format!("{}:", m.user), color);
+            push_run(t, format_args!("{}:", m.user), color);
             push_run(t, " ", TEXT_COLOR);
             for f in &m.parts {
                 let run_color = if f.verb {

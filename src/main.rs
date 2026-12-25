@@ -38,6 +38,9 @@ fn overlay_tokens(opts: &Options) -> OverlayTokens {
     if !opts.font.is_empty() {
         tok.font = opts.font.clone();
     }
+    if !opts.font_files.is_empty() {
+        tok.font_files = opts.font_files.clone();
+    }
     if opts.font_size > 0.0 {
         tok.font_body = opts.font_size;
         tok.font_user = opts.font_size;
