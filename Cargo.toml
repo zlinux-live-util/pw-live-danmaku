@@ -7,20 +7,17 @@ description = "Bilibili live chat TUI with an optional PipeWire overlay (Rust co
 license = "MIT"
 
 [dependencies]
+cpui = { path = "../cpui/crates/cpui" }
 anyhow = "1"
 base64 = "0.23"
 brotli = "9"
-cairo-rs = "0.21"
 clap = { version = "4", features = ["derive", "env"] }
 flate2 = "1"
 futures-util = "0.3"
-glib = "0.21"
 hmac = "0.13"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 kdl = "6.7"
 md-5 = "0.11"
-pango = "0.21"
-pangocairo = "0.21"
 ratatui = "0.30"
 ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 serde = { version = "1", features = ["derive"] }

@@ -246,7 +246,7 @@ fn main() -> Result<()> {
             opts.width * 4,
             opts.width,
             opts.height,
-            &messages,
+            messages,
         );
         write_png(&opts.dump, opts.width, opts.height, &buf)?;
         history.lock().unwrap().save();

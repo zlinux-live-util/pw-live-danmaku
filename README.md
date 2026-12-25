@@ -21,7 +21,7 @@ PipeWire. There is no browser, no child process, no IPC daemon and no systemd un
   WebSocket events with a periodic room-page poll, so they work for both sources. The PipeWire
   overlay shows chat only, without the stats block
 - **Optional PipeWire overlay**: a transparent BGRA video node rendered offscreen with
-  cairo/pango, showing the same chat rows
+  CPUI as a pure-CPU target, showing the same chat rows
 - **Two Bilibili sources**: the room WebSocket (`--source web`, cookie optional) or the official
   live open platform (`--source official`, AccessKey + project id + anchor identity code)
 - **Automatic reconnection** for both sources with exponential backoff (1s up to 30s); the official
@@ -44,17 +44,17 @@ PipeWire. There is no browser, no child process, no IPC daemon and no systemd un
 
 ```bash
 # Dependencies (Arch)
-sudo pacman -S --needed base-devel rust cargo pkgconf cairo pango libpipewire openssl
+sudo pacman -S --needed base-devel rust cargo pkgconf libpipewire openssl fontconfig
 
 git submodule update --init --recursive   # pw-video-simple-interface (PipeWire node)
 cargo build --release                     # -> target/release/pw-live-danmaku
 cargo install --path . --locked           # -> ~/.cargo/bin/pw-live-danmaku
 ```
 
-The Rust crate uses `cairo-rs` / `pango` / `pangocairo` to render the overlay offscreen directly
-into a BGRA buffer. That keeps the same system libraries and avoids a GPU/window-system dependency
-that a full Rust GUI framework (egui, iced, slint) would add; see
-[docs/development.md](docs/development.md). `build.rs` compiles only `cpp/pw_bridge.cpp` and the
+The Rust crate renders the overlay through CPUI's `Offscreen` target directly into a transparent
+BGRA-compatible snapshot, without creating a window or event loop; see
+[docs/development.md](docs/development.md). This branch depends on the local CPUI checkout at
+`../cpui/crates/cpui`. `build.rs` compiles only `cpp/pw_bridge.cpp` and the
 `lib/pw-video-simple-interface` submodule.
 
 ## Usage

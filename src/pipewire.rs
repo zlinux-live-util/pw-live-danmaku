@@ -19,7 +19,7 @@ struct PwBridgeRaw {
 }
 
 type FrameCb = unsafe extern "C" fn(*mut u8, c_int, c_int, c_int, *mut c_void);
-type StateCb = unsafe extern "C" fn(c_int, *mut c_void);
+type StateCb = extern "C" fn(c_int, *mut c_void);
 
 unsafe extern "C" {
     fn pw_bridge_create(
@@ -75,11 +75,7 @@ impl PwBridge {
 
     pub fn start(&self) -> Result<(), String> {
         let rc = unsafe { pw_bridge_start(self.raw) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(self.error())
-        }
+        if rc == 0 { Ok(()) } else { Err(self.error()) }
     }
 
     pub fn raw_usize(&self) -> usize {

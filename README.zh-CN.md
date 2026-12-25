@@ -16,7 +16,7 @@
 - **TUI 右上角数据**：B 站人气值（`人气`，即公开的 `online` 字段，不是同时在线人数）、房间观众榜计数、
   累计看过、当前榜一 (`榜一 名字 (分数)`)。数值由直播间 WebSocket 事件与定时抓取的房间页合并而来，
   两个源都能显示；PipeWire 叠加层只画弹幕，不带这块统计
-- **可选 PipeWire 叠加层**：用 cairo/pango 离屏渲染的透明 BGRA 视频节点，显示同样的弹幕行
+- **可选 PipeWire 叠加层**：用 CPUI 离屏纯 CPU 渲染的透明 BGRA 视频节点，显示同样的弹幕行
 - **两个 B 站源**：直播间 WebSocket（`--source web`，cookie 可选）或直播开放平台官方 API
   （`--source official`，AccessKey + 项目 ID + 主播身份码）
 - **自动重连**：两个源都在断线后按指数退避重连（1 秒起，最长 30 秒）；官方源每场结束或重连前都会
@@ -35,17 +35,16 @@
 
 ```bash
 # Arch 依赖
-sudo pacman -S --needed base-devel rust cargo pkgconf cairo pango libpipewire openssl
+sudo pacman -S --needed base-devel rust cargo pkgconf libpipewire openssl fontconfig
 
 git submodule update --init --recursive   # pw-video-simple-interface（PipeWire 节点）
 cargo build --release                     # -> target/release/pw-live-danmaku
 cargo install --path . --locked           # -> ~/.cargo/bin/pw-live-danmaku
 ```
 
-Rust 侧用 `cairo-rs` / `pango` / `pangocairo` 把叠加层直接离屏渲染进 BGRA 缓冲：复用系统库，
-不引入完整 Rust GUI 框架（egui、iced、slint）所需的 GPU / 窗口系统依赖；理由见
-[docs/development.md](docs/development.md)。`build.rs` 只编译 `cpp/pw_bridge.cpp` 与
-`lib/pw-video-simple-interface` 子模块。
+Rust 侧用 CPUI 的 `Offscreen` 目标把叠加层渲染成透明快照，再拷入 BGRA 缓冲，不创建窗口或事件循环；
+理由见 [docs/development.md](docs/development.md)。本分支依赖本机 `../cpui/crates/cpui` 路径。
+`build.rs` 只编译 `cpp/pw_bridge.cpp` 与 `lib/pw-video-simple-interface` 子模块。
 
 ## 使用
 

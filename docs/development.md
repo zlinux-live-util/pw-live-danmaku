@@ -28,7 +28,7 @@
 | `protocol_line.rs` + `render_tui.rs` | TUI 的 v1 行解析、RTF 样式解析、宽度折行和行渲染 |
 | `images_tui.rs` | TUI 头像后台下载线程与 ratatui-image 协议选择 |
 | `tui.rs` | ratatui 终端界面：顶栏状态、右上角观众数据、滚动回看、按键与图片开关 |
-| `overlay.rs` | cairo/pango 离屏渲染器：透明 ARGB32/BGRA 表面、聊天行、置顶醒目留言卡片、头像图片缓存 |
+| `overlay.rs` | CPUI 离屏渲染器：透明目标、聊天行、置顶醒目留言卡片、头像图片缓存、BGRA 快照拷贝 |
 | `pipewire.rs` | 通过 C ABI 调用 `cpp/pw_bridge.cpp`，启动 PipeWire 节点线程与退出清理 |
 | `http_util.rs` | 共享的 ureq agent（显式 NativeTls）与 User-Agent |
 | `main.rs` | 解析配置、组装 tokio runtime 与各任务、`--dump`/TUI/overlay 运行模式、信号处理 |
@@ -52,12 +52,13 @@
 - **信号/退出**：`stop` 置位后源任务会尽快结束当前会话；官方源在返回前调用 `/v2/app/end`，主线程
   等待 runtime 收尾、停止 PipeWire 节点并写入历史。
 
-### 为什么渲染用 cairo/pango 绑定而不是 Rust GUI 框架
+### 为什么渲染用 CPUI 的 Offscreen
 
-叠加层需要的是「渲染到一块透明 BGRA 离屏缓冲」，不需要窗口、输入、GPU 上下文或事件循环。完整 GUI
-框架（egui/iced/slint 等）会带入窗口系统或 wgpu/GL 依赖，还要额外处理透明背景、按像素格式导出与
-在非 GUI 线程渲染。`cairo-rs` / `pango` / `pangocairo` 直接复用发行版已有的 cairo/pango（与原实现
-相同的排版与字体能力），输出的表面就是 PipeWire 需要的 BGRA；TUI 由 ratatui 负责，二者互不依赖。
+叠加层需要的是「渲染到一块透明 BGRA 离屏缓冲」，不需要窗口、输入、GPU 上下文或事件循环。
+CPUI 的 `Offscreen` + `Context::frame` 可以在无显示服务下运行，快照本身就是预乘 alpha 的
+`0xAARRGGBB`（小端字节序为 BGRA），可直接拷给 PipeWire；同时复用 CPUI 的字体、折行、
+富文本颜色和布局。当前差距是 CPUI 没有文字描边 API，叠加层暂时不画黑色描边。分支里 CPUI
+通过本地路径 `../cpui/crates/cpui` 引入，正式采用前需要改成可分发依赖。
 
 ### Rust/C++ 边界
 
@@ -77,7 +78,7 @@ cargo clippy --all-targets                # 可选
 ```
 
 需要 Rust（edition 2024，`rust-version = "1.95"`）、C++20 编译器、`pkg-config`、`libpipewire-0.3` 开发文件、
-cairo/pango 开发文件与 OpenSSL（`native-tls`）。没有 Makefile、没有 systemd 安装目标；需要重连、
+fontconfig 与 OpenSSL（`native-tls`）。没有 Makefile、没有 systemd 安装目标；需要重连、
 历史、配置都通过程序自身处理。
 
 ## 测试
@@ -115,14 +116,13 @@ Rust crate 由 Cargo 管理；系统库动态链接：
 
 | 库 | 用途 | 许可 |
 | --- | --- | --- |
-| cairo / pango / pangocairo | 叠加层绘制与文字排版 | LGPL-2.1 / LGPL-2.0+ |
 | fontconfig | 字体查找与注册 | MIT 类 |
 | PipeWire | 视频节点 | MIT OR LGPL-2.1+ |
 | OpenSSL | TLS（native-tls、tungstenite、ureq 共用） | Apache-2.0 |
 | `pw-video-simple-interface` | PipeWire 节点封装（子模块，源码编入） | MIT |
 
-Rust 依赖的主要 crate：tokio、tokio-tungstenite、ureq、ratatui、ratatui-image、cairo-rs、pango、
-pangocairo、kdl、serde/serde_json、image、clap、brotli、flate2、hmac/sha2/md-5、base64。
+Rust 依赖的主要 crate：tokio、tokio-tungstenite、ureq、ratatui、ratatui-image、cpui、
+kdl、serde/serde_json、image、clap、brotli、flate2、hmac/sha2/md-5、base64。
 各 crate 的许可随 `Cargo.lock` 与 cargo 元数据可查。OBS 侧
 [obs-pwvideo](https://github.com/tasokait/obs-pwvideo) 是独立 GPLv2 程序，只通过 PipeWire 节点数据流
 交互。原实现中的协议结论与实测记录保留在 [internals.md](internals.md)。
