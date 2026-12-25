@@ -264,14 +264,22 @@ impl App for OverlayApp {
         ui.column()
             .w(w)
             .h(h)
-            .justify_end()
-            .gap(ROW_GAP)
-            .pb(ROW_GAP)
             .overflow_hidden()
             .children(|ui| {
-                for m in messages[start..].iter().filter(|m| m.kind != MsgKind::Paid) {
-                    draw_chat_row(ui, w, tok, images, m);
-                }
+                // Anchor the stack to the bottom with absolute positioning: a bottom-justified
+                // column stops offsetting once its children exceed the height, which would clip
+                // the newest row at the bottom instead of the oldest row at the top.
+                ui.column()
+                    .absolute()
+                    .left(0.0)
+                    .bottom(ROW_GAP)
+                    .w(w)
+                    .gap(ROW_GAP)
+                    .children(|ui| {
+                        for m in messages[start..].iter().filter(|m| m.kind != MsgKind::Paid) {
+                            draw_chat_row(ui, w, tok, images, m);
+                        }
+                    });
             });
 
         if !pinned.is_empty() {
@@ -687,6 +695,32 @@ mod bench {
             p50.as_secs_f64() * 1000.0,
             p95.as_secs_f64() * 1000.0
         );
+    }
+
+    #[test]
+    fn overflowing_chat_keeps_bottom_padding() {
+        const W: i32 = 480;
+        const H: i32 = 350;
+        let mut renderer = OverlayRenderer::new(W, H, OverlayTokens::default()).expect("renderer");
+        let mut buf = vec![0u8; (W as usize) * (H as usize) * 4];
+        renderer.render_to(
+            buf.as_mut_ptr(),
+            W * 4,
+            W,
+            H,
+            crate::demo::demo_messages(),
+        );
+        let row = |y: usize| &buf[y * (W as usize) * 4..(y + 1) * (W as usize) * 4];
+        for y in (H as usize - 2)..(H as usize) {
+            assert!(
+                row(y).chunks_exact(4).all(|p| p[3] == 0),
+                "bottom padding row {y} has content"
+            );
+        }
+        let content_near_bottom = ((H as usize - 12)..(H as usize - 2))
+            .filter(|&y| row(y).chunks_exact(4).any(|p| p[3] > 0))
+            .count();
+        assert!(content_near_bottom > 0, "chat should be anchored at the bottom");
     }
 
     #[test]
