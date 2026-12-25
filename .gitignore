@@ -12,3 +12,6 @@ compile_commands.json
 *.cookie
 cookie.txt
 .cookie
+# Cargo build output
+target/
+*.rs.bk

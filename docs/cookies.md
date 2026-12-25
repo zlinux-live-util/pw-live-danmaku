@@ -31,28 +31,10 @@ chmod 600 ~/.config/pw-live-danmaku/cookie
 **推荐 `--cookie-file`。** 两者互斥，同时给是非零退出码。两种方式下 cookie **都不会被写进日志**，
 也不会出现在任何错误信息里。
 
-## systemd：写 `%h`，不要写 `~`
+## 路径写法
 
-unit 里的路径必须用 systemd 的 `%h` specifier：
-
-```bash
-make install-service SERVICE_ARGS="--room 545068 --cookie-file %h/.config/pw-live-danmaku/cookie"
-```
-
-**systemd 不展开 `~`**，它把这个字符原样交给程序。程序再按字面路径 `~/.config/...` 去读，而 unit 的
-`WorkingDirectory` 是 `$HOME`，于是它实际找的是 `$HOME/~/.config/...`——一个不可能存在的路径。
-
-这个坑的实际后果不是一次报错，而是**每 3 秒一次崩溃重启**：程序退出 1，`Restart=on-failure` +
-`RestartSec=3` 把它拉起来，再崩，再拉。`StartLimitBurst` 的默认值（10 秒内 5 次）拦不住它，因为每次
-重试本身也在消耗配额，窗口永远不满。现在 unit 里显式写了 `StartLimitIntervalSec=60` /
-`StartLimitBurst=5`，5 次失败后就停住并保持 failed，等人来看。
-
-程序自己也展开 `~`（`--cookie-file` 与 `--history-file` 都展开）。这不是冗余：shell 里的 `~` 是 shell
-的功能，从不经过程序，所以它对 systemd 写的 unit 一无所知。两者都要——`%h` 只有 unit 能用，而程序侧的
-展开让同一份参数在任何来源下含义一致。
-
-unit 里还需要 `ReadOnlyPaths=-%h/.config/pw-live-danmaku` 才能读到那个 cookie 文件；前缀 `-` 不能去掉，
-否则没有 cookie 的用户会因为目录不存在而在 `ExecStart` 之前就起不来，而 cookie 是可选的。
+`--cookie-file` 与配置里的 `cookie-file` 都支持开头的 `~`（程序自己展开为 `$HOME`）。配置文件
+本身可能有凭据，建议和 cookie 文件一样保持 `chmod 600`。不再提供 systemd 单元。
 
 ## 退出码
 

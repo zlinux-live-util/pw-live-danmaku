@@ -1,5 +1,8 @@
 # 跨重启的历史
 
+> 本文记录历史文件格式与跨重启行为；旧的 systemd / 固定面板分割线细节已随统一 Rust 版本移除，
+> 当前实现位于 `src/history.rs`。
+
 面板是**窗口**不是日志：留最近若干行，更早的忘掉。所以直播中途才打开 OBS，画面是从空列开始的
 ——房间明明正在聊。`--history N` 把同一个窗口同时留在盘上，下次启动先画出来，中间一条分割线。
 
@@ -77,48 +80,11 @@ deque push，`HistoryStore::add()` 不碰磁盘，只回答「现在该落盘了
 醒目留言在置顶图层里按站方给的时长停留；站方没给时按金额查表（1 分钟～2 小时）。把昨天的那条
 重新置顶，等于对着观众谎报它是什么时候付的钱。
 
-### 七、分割线是列里的一行，不是画面上的一层
+### 七、当前 Rust 实现
 
-分割线画在 `Panel::rebuildLayer(msgs, divider=true)` 里，**占一条行的高度**，跟着 `contentH_` 参与
-滚动和裁剪。如果把它当成固定在画面底部的一层，新消息会从它**上面**长出来，视觉上就成了「实时弹幕在
-上、历史在下」——正好把两者的关系说反了。作为一行，它随历史一起被顶上移，最后一起移出画面。
-
-线宽用文字描边同样的 `1.5`，并且**先描一道更宽的深色再画浅色的本体**：这个 alpha 下的发丝线遇到亮画面
-会直接消失，而亮画面恰恰是唯一要紧的背景。标签居中，线在标签两侧断开（`gapHalf` 取标签半宽加 10px，
-并夹到线长的一半以内，否则窄面板 + 长 `--history-label` 会把两段线画反）。
-
-### 八、systemd：StateDirectory
-
-unit 里有 `ProtectHome=read-only`，`~/.local/state` 也在其中，所以光加 `--history` 会写不进去。
-`StateDirectory=pw-live-danmaku` 建目录并只给这一个目录写权限。即便这条被删掉，程序也只是
-「没有历史」而不会启动失败——**写盘失败只警告一次并关掉本轮历史**，不会每条消息刷一行日志。
-
-### 九、自定义 `--history-file`：`ProtectHome=read-only` 一样会锁住
-
-`StateDirectory=` 只放行它自己那一个目录。把 `--history-file` 指到 `$HOME` 下的别处——最容易踩
-的就是和 cookie 做邻居，`%h/.config/pw-live-danmaku/history.json`——那个目录仍然是只读的，第一次
-写盘就失败：
-
-```text
-[history] cannot write /home/.../.config/pw-live-danmaku/history.json.tmp: Read-only file system
-[history] history is off for the rest of this run
-```
-
-症状是启动横幅永远 `0 restored`；房间没开播时连上面那两行都要等到下一条弹幕才出现，所以只看横幅
-很容易以为历史功能没实现。修法是给那个目录单独开权限：
-
-```ini
-ReadWritePaths=-%h/.config/pw-live-danmaku
-```
-
-一个 systemd 的坑：**同一个路径不要同时出现在 `ReadOnlyPaths=` 和 `ReadWritePaths=` 里**——完全
-相同的路径会让只读那一边生效，`ReadWritePaths=` 被顶掉，写盘照旧失败。unit 模板里那行
-`ReadOnlyPaths=-%h/.config/pw-live-danmaku` 是给 cookie 的，要写这个目录就得去掉它、或收窄成
-`-%h/.config/pw-live-danmaku/cookie`。收窄只解决「互相顶掉」，不保证 cookie 还是只读：父目录一旦
-可写，subpath 的只读在实测里拦不住——好在那个目录本来就只有这个服务在写。
-
-改完 unit 要 `systemctl --user daemon-reload` 再 `systemctl --user restart pw-live-danmaku`，
-`systemd-analyze --user verify <unit>` 可以先验证语法。
+恢复的历史行会在启动时直接填入消息窗口（`SharedState.messages` 与 TUI 列表），新弹幕接在后面。
+历史文件格式保持不变（`format: 1`），文件路径仍由 `--history-file` 指定、行数由 `--history` 控制；
+写盘失败只警告并关闭本轮历史，不会让程序退出。`--history-label` 仍会被配置解析接受（兼容旧配置）。
 
 ## 端到端复现
 
@@ -130,7 +96,7 @@ printf '%s' '{"format":1,"saved":"2026-10-04T12:00:00Z","room":"545068","message
    "amount":"","amountValue":0,"durationMs":0,"guardLevel":0,"count":0,"mergeKey":"",
    "parts":[{"emote":0,"text":"这是上一次启动时留下的弹幕","url":"","px":0,"verb":false}]}]}' \
   > /tmp/h.json
-./pw-live-danmaku --room 545068 --history 20 --history-file /tmp/h.json \
+cargo run -- --room 545068 --history 20 --history-file /tmp/h.json \
                   --dump /tmp/e2e.png --count 3
 # [history] restored 1 row(s) from /tmp/h.json
 ```
@@ -138,4 +104,4 @@ printf '%s' '{"format":1,"saved":"2026-10-04T12:00:00Z","room":"545068","message
 实测输出（房间 545068，2026-10-04）：读回 3 行手写的历史、画出分割线，再叠上本次真实连上来的 3 行；
 `/tmp/h.json` 落盘后是 6 行、**没有残留 `.tmp`**。
 
-格式与窗口的往返由 `tests/history_test.cpp` 覆盖（`make test`）。
+格式与窗口的往返由 `src/history.rs` 内的 Rust 单元测试覆盖（`cargo test`）。

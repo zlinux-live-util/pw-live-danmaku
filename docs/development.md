@@ -1,186 +1,134 @@
 # 开发与构建
 
-面向贡献者与打包者：架构、构建细节、目录结构、依赖许可、贡献约定。
+面向贡献者与打包者：统一架构、Rust/C++ 边界、构建方式、目录结构、依赖许可与测试。
 
-协议与渲染层面的硬性约束、实测结论和踩过的坑在 [internals.md](internals.md)，**改渲染路径前先读
-那篇**。用户侧的三篇：历史 [history.md](history.md)、性能 [performance.md](performance.md)、
-凭据 [cookies.md](cookies.md)。要接本机弹幕源的客户端读 [ws-protocol.md](ws-protocol.md)。
+用户侧文档：[config.md](config.md)（KDL 配置与环境变量）、[official.md](official.md)（开放平台）、
+[history.md](history.md)、[cookies.md](cookies.md)、[ws-protocol.md](ws-protocol.md)。
+协议实测与历史踩坑见 [internals.md](internals.md)。
 
 ## 架构
 
-单进程，各阶段在同一进程内通过内存传递数据。
+单个 Rust 可执行文件，主界面是终端 TUI；PipeWire 叠加层是可选的第二输出。没有 IPC、没有
+`pw-live-danmaku-cli` 子项目、没有 systemd 单元。
 
-| 阶段 | 输入 | 输出 | 实现 |
-| --- | --- | --- | --- |
-| 协议引导 | 房间号 / URL | 真实房间号、WBI 签名、连接信息 | `bili` + `ws`，HTTP 引导 + TLS WebSocket 读循环，常驻连接，不 fork 子进程 |
-| 事件解析 | 压缩的 WebSocket 帧 | `Message` 快照 | `bili`（JSON 事件）、`pb`（无 schema 的 protobuf）、`notice`（置顶卡片） |
-| 素材获取 | 头像 / 表情 / 礼物图标 URL | 解码后的 cairo 表面（LRU 缓存） | `images` + `avatars` + 子模块的 `AssetCache`，后台线程下载 |
-| 版面渲染 | `Message` 列表 + 表面 | BGRA 帧（预乘 alpha） | `panel` + `notice`，cairo + pango |
-| 跨重启历史 | 行的增删 | 磁盘上的一个 JSON 文件 | `history`，原子写 + 节流，见 [history.md](history.md) |
-| 本机弹幕源 | 面板画出的同一行 | `127.0.0.1` 上的类型化 WebSocket text 帧 | `broadcast`（`--ws` / `--ws-rtf`），格式见 [ws-protocol.md](ws-protocol.md) |
-| 视频输出 | BGRA 帧 | `Stream/Output/Video` 节点 | [`pw-video-simple-interface`](https://github.com/zlinux-live-util/pw-video-simple-interface)，libpipewire |
-
-`Message`（`src/message.hpp`）是整条链路的分界线：站点实现把各自的事件翻译成 `Message`，面板只把
-`Message` 变成像素，完全不知道消息从哪来。**加第二个站点是再写一个翻译器的事，而不是改面板**——
-Twitch 的接口位就是为它留的。
-
-进程私有内存 94 MB，实测 CPU 约 3.0% 单核，详见 [performance.md](performance.md)。
-
-### 线程
-
-| 线程 | 职责 |
+| 模块 | 职责 |
 | --- | --- |
-| 主线程 | `pwvideo::VideoNode::run()`（PipeWire 主循环），`process` 回调内只做渲染与拷贝 |
-| 站点线程 | HTTP 引导 + WebSocket 读循环；把消息写进 `Shared`，帧线程只取快照 |
-| 广播线程 | `--ws` 时的本机 WebSocket 服务端：单线程 poll 收发，站点线程只往队列里投递，不等慢客户端 |
+| `config.rs` | `clap` 命令行、KDL 配置（`kdl` crate）、`PW_LIVE_DANMAKU_*` 环境变量，按 默认值 < 文件 < 环境 < 命令行 合并 |
+| `model.rs` | 平台无关的 `Message` / `Fragment` 模型；入场与礼物合并器（`EntryMerger` / `GiftMerger`） |
+| `event.rs` | 源到核心的事件：`Message`、`Stats`、`Connected`、`Disconnected`、`Status` |
+| `web.rs` | 直播间网页源：buvid3、WBI 签名、`room_init`、`getDanmuInfo`、TLS WebSocket、压缩包解压、JSON/无 schema protobuf 事件解析、心跳与自动重连 |
+| `official.rs` | 直播开放平台源：HMAC-SHA256 签名、`/v2/app/start`、WS 鉴权、双心跳、`/v2/app/end`、`LIVE_OPEN_PLATFORM_*` 映射、自动重连 |
+| `pb.rs` | 无 schema 的 protobuf 读取器（`data.pb` 等 base64 blob） |
+| `stats.rs` | 观众数据：解析房间页内嵌的 Neptune JSON、`get_info` 在线数兜底、解析 `WATCHED_CHANGE` / `ONLINE_RANK_COUNT` / `ONLINE_RANK_V3` 等 WS 命令，以及 20 秒轮询线程 |
+| `state.rs` | `SharedState`（最近消息、`RoomStats`、连接状态）与 `Shared = Arc<Mutex<SharedState>>` |
+| `core.rs` | 源事件分发、发布行（写入 `Shared`、TUI 通道、`--ws` 广播、历史）、合并器定时 flush、秒数计时 |
+| `wire.rs` | `--ws` 的 v1 制表符帧编码与 Resonite RTF 标签；TUI 使用的纯文本投影 |
+| `ws_feed.rs` | 回环 `127.0.0.1` 上的 tokio-tungstenite WebSocket 服务端 |
+| `history.rs` | 历史 JSON 的读取、节流原子写与恢复 |
+| `protocol_line.rs` + `render_tui.rs` | TUI 的 v1 行解析、RTF 样式解析、宽度折行和行渲染 |
+| `images_tui.rs` | TUI 头像后台下载线程与 ratatui-image 协议选择 |
+| `tui.rs` | ratatui 终端界面：顶栏状态、右上角观众数据、滚动回看、按键与图片开关 |
+| `overlay.rs` | cairo/pango 离屏渲染器：透明 ARGB32/BGRA 表面、聊天行、置顶醒目留言卡片、头像图片缓存 |
+| `pipewire.rs` | 通过 C ABI 调用 `cpp/pw_bridge.cpp`，启动 PipeWire 节点线程与退出清理 |
+| `http_util.rs` | 共享的 ureq agent（显式 NativeTls）与 User-Agent |
+| `main.rs` | 解析配置、组装 tokio runtime 与各任务、`--dump`/TUI/overlay 运行模式、信号处理 |
+| `cpp/pw_bridge.cpp` | 唯一的 C++：把 `pw-video-simple-interface` 的 `VideoNode` 包成 C ABI，转发帧与状态回调 |
+| `lib/pw-video-simple-interface/` | git 子模块：PipeWire 节点注册、缓冲声明、帧率协商、帧回调契约 |
 
-与视频节点库那条契约一致：**帧回调内绝不进行网络访问，也不分配**。`Shared::snapshot()` 在锁内做一次值
-拷贝，帧线程拿到的是快照而不是活引用。心跳由**读循环的读超时驱动**（`ws.next(msg, 1000)` 每秒返回一次
-Timeout），不另开定时器线程。
+`Message` 是链路分界线：`web.rs` 与 `official.rs` 把各自事件翻译为 `Message`，渲染、历史、`--ws`
+只认识 `Message`。官方源没有关注/分享事件；它和网页源都可用 TUI、叠加层、历史和 `--ws`。
 
-PipeWire 侧（节点注册、缓冲声明、帧率协商、帧回调契约）全部在
-[`pw-video-simple-interface`](https://github.com/zlinux-live-util/pw-video-simple-interface)
-子模块里，本项目只提供「给我一帧」的回调；该层的排查手段见它的
-[internals.md](../lib/pw-video-simple-interface/docs/internals.md)。
+### 任务与线程
+
+- **tokio runtime**（2 个工作线程）：源会话（网页 WS 或官方 start/WS/heartbeat/end）、核心事件分发、
+  `--ws` 服务端、信号监听（SIGINT/SIGTERM/SIGHUP 置 `stop`）。
+- **核心分发任务**：把源事件写入 `Shared`，并通过 `std::sync::mpsc` 发一份 `Message` 给 TUI；同时向
+  tokio `broadcast` 通道发 `--ws` 行。入场/礼物的合并与定时 flush 也在这里。
+- **统计轮询 OS 线程**：每 20 秒按已知的真实房间号抓房间页 / `get_info`，更新 `SharedState.stats`。
+- **TUI 线程**（主线程）：ratatui 事件循环，轮询 `Shared` 的状态与统计数据并消费消息通道。
+- **PipeWire 线程**（仅 `--overlay`）：`pwvideo::VideoNode::run()` 循环；每帧回调从 `Shared` 拷贝最近
+  160 条消息快照，在 `OverlayRenderer` 内渲染到 BGRA 帧并交给节点。帧回调不做网络访问；
+  头像由 `OverlayRenderer` 的后台下载线程预先取回并缓存。
+- **信号/退出**：`stop` 置位后源任务会尽快结束当前会话；官方源在返回前调用 `/v2/app/end`，主线程
+  等待 runtime 收尾、停止 PipeWire 节点并写入历史。
+
+### 为什么渲染用 cairo/pango 绑定而不是 Rust GUI 框架
+
+叠加层需要的是「渲染到一块透明 BGRA 离屏缓冲」，不需要窗口、输入、GPU 上下文或事件循环。完整 GUI
+框架（egui/iced/slint 等）会带入窗口系统或 wgpu/GL 依赖，还要额外处理透明背景、按像素格式导出与
+在非 GUI 线程渲染。`cairo-rs` / `pango` / `pangocairo` 直接复用发行版已有的 cairo/pango（与原实现
+相同的排版与字体能力），输出的表面就是 PipeWire 需要的 BGRA；TUI 由 ratatui 负责，二者互不依赖。
+
+### Rust/C++ 边界
+
+只保留 PipeWire 节点所需的 `cpp/pw_bridge.cpp` 与固定版本的 `pw-video-simple-interface`。桥接层
+不包含渲染、协议或状态，只提供 `pw_bridge_create/start/run/quit/stop/streaming/error/destroy` 与
+帧/状态 C 回调。`build.rs` 用 `pkg-config` 探测 `libpipewire-0.3`，再用 `cc` 以 C++20 编译桥接层与
+子模块源码。
 
 ## 构建
 
 ```bash
-git submodule update --init --recursive   # 视频节点库是子模块
-make                                      # → ./pw-live-danmaku
-make PORTABLE=1                           # 同上，但不加 -march=native
-make run                                  # 构建并运行
-make test                                 # 协议与历史格式的单测
-make verify                               # 挂一个消费者把帧落盘（需要 gst-launch-1.0）
-make compile-commands                     # 生成 compile_commands.json 供 clangd 使用
+git submodule update --init --recursive   # lib/pw-video-simple-interface
+cargo build --release                     # target/release/pw-live-danmaku
+cargo test                                # 单元测试
+cargo install --path . --locked           # 安装到 ~/.cargo/bin/pw-live-danmaku
+cargo clippy --all-targets                # 可选
 ```
 
-子模块的源码直接编进本项目的构建树：同一套编译参数、没有需要跟踪的 ABI、子模块目录里不留 `.o`。
-未初始化子模块时 `make` 会带明确提示直接报错。
+需要 Rust（edition 2024，`rust-version = "1.95"`）、C++20 编译器、`pkg-config`、`libpipewire-0.3` 开发文件、
+cairo/pango 开发文件与 OpenSSL（`native-tls`）。没有 Makefile、没有 systemd 安装目标；需要重连、
+历史、配置都通过程序自身处理。
 
-### 编译参数
-
-| 参数 | 说明 |
-| --- | --- |
-| `-O3 -g -funroll-loops` | 默认优化级别。`-g` 保留调试信息，发布构建去掉它即可 |
-| `-march=native` | 每帧文字合成的热循环收益明显。代价是二进制绑定本机指令集 |
-| `PORTABLE=1` | 去掉 `-march=native`。换机器运行或打包分发时用它 |
-| `EXTRA_CXXFLAGS` | 追加自己的编译参数 |
-| `SERVICE_ARGS` | `make install-service` 时写进 unit 的启动参数 |
-| `ROOM` | `make verify` 时用的房间号，默认 545068 |
-| `PWNODE_DIR` | 子模块目录，默认 `lib/pw-video-simple-interface` |
-
-`-march=native` 打在每帧文字合成的热循环上，理由与实测在 [internals.md](internals.md) 的
-「M1 渲染侧」一节。改热循环之前先写微基准，别凭直觉改。
-
-### systemd unit
-
-仓库里的 `pw-live-danmaku.service` 是含 `@REPO@` 与 `@ARGS@` 的模板，由 `make install-service` 渲染
-（而不是复制）到 `~/.config/systemd/user/`。该目标只写 unit 并 `daemon-reload`，不会 enable 或启动。
+## 测试
 
 ```bash
-make install-service
-make install-service SERVICE_ARGS="--room 545068 --size 480x1080 --fps 30 --history 60"
-make uninstall-service
+cargo test
 ```
 
-unit 里有三处不是随手写的：`StartLimitBurst=5` 显式收口（默认 10 秒 5 次拦不住「每 3 秒重试一次」
-这种循环，因为每次重试本身也在消耗配额）、`KillSignal=SIGTERM`（程序自己处理 SIGINT/SIGTERM 并在
-PipeWire 主循环里销毁流，systemd 若抢先 SIGKILL 会出现 `pw_stream_destroy called from wrong context`）、
-`StateDirectory=pw-live-danmaku`（给 `--history` 一个可写目录）。带 cookie 时路径要写 `%h` 而不是 `~`，
-理由见 [cookies.md](cookies.md)。
+单元测试内嵌在对应模块的 `#[cfg(test)] mod tests` 中（当前 17 个）：历史文件往返与 UTC 时间格式、
+v1 行解析与 RTF/`noparse`/alpha 处理、TUI 渲染、折行、金额/时长/大航海格式化、头像颜色稳定性与滚动
+边界。端到端检查：
 
-### 编辑器工具链
+```bash
+cargo run -- --demo --dump /tmp/demo.png
+cargo run -- --room 545068 --seconds 20 -v
+```
 
-`make compile-commands` 生成 `compile_commands.json`（已被 `.gitignore` 排除）。子模块头文件只能通过
-Makefile 里的 `-I` 找到，没有这份数据库 clangd 解析不了 `pwvideo.hpp` / `text.hpp`，会报一片假错误。
-`.pi-lens.json` 是 pi-lens 的配置，目前只排除了 `Makefile`。
+`--dump` 不需要 PipeWire；`--overlay` 需要可用的 PipeWire 会话。
 
 ## 目录结构
 
 | 路径 | 内容 |
 | --- | --- |
-| `README.md` | 英文 README |
-| `README.zh-CN.md` | 中文 README |
-| `LICENSE` | MIT 许可证全文 |
-| `docs/` | 本目录下的文档与 `--dump` 效果图 |
-| `docs/internals.md` | 协议实测、渲染侧约束、踩过的坑、调试命令（改代码前先读） |
-| `docs/history.md` | 跨重启历史的行为与实现 |
-| `docs/performance.md` | 性能实测数据与省开销的做法 |
-| `docs/cookies.md` | 凭据（cookie）的给法与 systemd 陷阱 |
-| `docs/ws-protocol.md` | 本机 WebSocket 弹幕源的帧格式规范（类型、字段、富文本） |
-| `docs/development.md` | 本文：架构、构建、目录结构、贡献约定 |
-| `Makefile` | 构建脚本，含 `test` / `verify` / `run` / `install-service` / `uninstall-service` / `compile-commands` 目标 |
-| `pw-live-danmaku.service` | systemd 用户服务模板，由 `make install-service` 渲染安装 |
-| `src/message.{hpp,cpp}` | `Message` 与 `Fragment`：与平台无关的消息模型（整条链路的分界线） |
-| `src/bili.{hpp,cpp}` | B 站引导、WBI 签名、JSON 事件解析、入场/礼物合并 |
-| `src/ws.{hpp,cpp}` | 自写的 RFC 6455 TLS WebSocket 客户端（OpenSSL，不引第三方）；握手 Accept 的计算导出给服务端复用 |
-| `src/broadcast.{hpp,cpp}` | 本机 WebSocket 弹幕源：类型化字段线格式（规范见 `docs/ws-protocol.md`）、Resonite RTF 标签，以及 loopback 上的 RFC 6455 服务端（明文，单线程 poll） |
-| `src/pb.{hpp,cpp}` | 无 schema 的 protobuf 读取器（`data.pb` 的 base64 blob） |
-| `src/notice.{hpp,cpp}` | 置顶图层：醒目留言与上舰卡片，站方给了时长就用它，否则按金额停留 |
-| `src/panel.{hpp,cpp}` | cairo + pango 聊天面板：静态层 + 增量移位、左侧色条、折行 |
-| `src/images.{hpp,cpp}` | 表情与礼物图标的缓存（`ImageStore`） |
-| `src/avatars.{hpp,cpp}` | 头像缓存，每帧从行几何重画而不烘焙 |
-| `src/history.{hpp,cpp}` | 跨重启的历史文件 |
-| `src/json.{hpp,cpp}` | 极简只读 JSON 解析器 |
-| `src/demo_faces.{hpp,cpp}` | `--demo` 的合成头像，让离线调版面也能看见头像框的位置 |
-| `src/main.cpp` | 模块组装、命令行解析、PipeWire 节点与渲染回调 |
-| `tests/` | `bili_test`（钉住原始 blob）、`history_test`（往返与窗口）、`json_test`、`broadcast_test`（类型化线格式与握手/成帧） |
-| `lib/pw-video-simple-interface/` | git 子模块：视频节点（注册、缓冲、帧率协商）与 cairo 辅助模块（帧、文字、素材缓存、HTTP） |
+| `Cargo.toml`, `Cargo.lock` | Rust 包与锁定依赖 |
+| `build.rs` | 编译 `cpp/pw_bridge.cpp` 与 `lib/pw-video-simple-interface/src/pwvideo.cpp`，链接 PipeWire |
+| `cpp/pw_bridge.cpp` | PipeWire 节点的 C ABI 薄桥接 |
+| `src/*.rs` | 统一 Rust 实现（见上方模块表） |
+| `lib/pw-video-simple-interface/` | git 子模块：PipeWire 视频节点库 |
+| `docs/` | 用户与开发文档、示例图 |
+| `README.md`, `README.zh-CN.md` | 英文/中文 README |
 
 ## 依赖与许可
 
-运行期依赖全部是发行版仓库里的系统库，不涉及语言包管理器：
+Rust crate 由 Cargo 管理；系统库动态链接：
 
-| 库 | 用途 | 上游声明的许可 |
+| 库 | 用途 | 许可 |
 | --- | --- | --- |
-| cairo | 绘制 | LGPL-2.1-only OR MPL-1.1 |
-| pango | 文字排版 | LGPL-2.0-or-later |
-| gdk-pixbuf | 图片解码 | LGPL-2.0-or-later |
-| glib | gdk-pixbuf 依赖 | LGPL-2.0-or-later |
-| fontconfig | 字体解析与注册（`--font-file`） | MIT-style |
-| PipeWire | 视频节点 | MIT OR LGPL-2.1-or-later |
-| libcurl | HTTP 引导与素材下载 | curl 许可（MIT 类） |
-| OpenSSL | TLS | Apache-2.0 |
-| brotli | WebSocket 帧解压 | MIT |
-| zlib | gzip 解压 | Zlib |
+| cairo / pango / pangocairo | 叠加层绘制与文字排版 | LGPL-2.1 / LGPL-2.0+ |
+| fontconfig | 字体查找与注册 | MIT 类 |
+| PipeWire | 视频节点 | MIT OR LGPL-2.1+ |
+| OpenSSL | TLS（native-tls、tungstenite、ureq 共用） | Apache-2.0 |
+| `pw-video-simple-interface` | PipeWire 节点封装（子模块，源码编入） | MIT |
 
-这些库均以动态链接使用，没有捆绑或修改其代码，各自适用其自身许可。
-
-OBS 侧的 [obs-pwvideo](https://github.com/tasokait/obs-pwvideo) 是 GPLv2 的独立程序，与本项目之间
-只有 PipeWire 节点的运行时数据流，不构成链接或派生关系，故各自许可互不影响。
-
-## 测试
-
-```bash
-make test
-```
-
-协议层没有 UI，所以直接测而不是通过画面测：
-
-| 测试 | 钉住的东西 |
-| --- | --- |
-| `tests/bili_test.cpp` | **原始 blob**，不是重新拼的载荷——站方改打包方式会在这里失败，而不是变成一个悄悄空掉的画面；另有 WBI 签名的完整向量、表情切分规则 |
-| `tests/history_test.cpp` | 文件往返、窗口、节流，以及必须被拒绝的文件 |
-| `tests/json_test.cpp` | 只读 JSON 解析器 |
-| `tests/broadcast_test.cpp` | 弹幕线格式：每种类型的字段数、顺序与值，RTF 转义；RFC 6455 的示例握手向量、帧收发、ping/pong，以及两种拒连（未 mask 的帧、非 WebSocket 请求） |
-| `tests/ws_test.cpp` | 客户端的成帧与消息层：分片重组（分片之间还插一个 ping）、二进制帧、close 回显、客户端帧的 mask 位；用一个自签证书的脚本 TLS 服务端驱动真实的 connect/握手/读路径 |
-
-端到端那一步是 `make verify`：挂一个消费者，把帧落盘，用文件大小反推尺寸（BGRA，逐帧
-`width*height*4` 字节）。需要 `gst-launch-1.0` 与 `pipewiresrc`；没有它们就跑不了，此时渲染侧的性能
-数字只能沿用上一次实测。
+Rust 依赖的主要 crate：tokio、tokio-tungstenite、ureq、ratatui、ratatui-image、cairo-rs、pango、
+pangocairo、kdl、serde/serde_json、image、clap、brotli、flate2、hmac/sha2/md-5、base64。
+各 crate 的许可随 `Cargo.lock` 与 cargo 元数据可查。OBS 侧
+[obs-pwvideo](https://github.com/tasokait/obs-pwvideo) 是独立 GPLv2 程序，只通过 PipeWire 节点数据流
+交互。原实现中的协议结论与实测记录保留在 [internals.md](internals.md)。
 
 ## 贡献
 
-- 行为改动：附命令与其输出。
-- 性能结论：附测量数据。没有测量来源的数字不写进文档。
-- 协议结论：附抓包或复现命令。`docs/internals.md` 里每条结论都带对照数据或命令，照这个标准写。
-- 改渲染路径前先读 [internals.md](internals.md)；PipeWire 相关代码在
-  [`pw-video-simple-interface`](https://github.com/zlinux-live-util/pw-video-simple-interface)。
-- 说明工作是怎么产出的（建议而非要求），便于回溯。
-- 补丁的审核、验证与后续维护由提交者承担。
-
-本项目没有 CLA；贡献按 MIT 进入本项目。
-
-写文档时区分两类内容：README 只留普通用户需要的东西（怎么构建、怎么用、参数含义），实现细节、实测
-数据与调参原理放进 `docs/`。README 是英文为主、中文镜像同步维护的两份，`docs/` 目前仅中文。
+- 行为改动附命令与输出；协议结论附抓包或复现命令。
+- 修改渲染前先读 [internals.md](internals.md) 中与协议和排版相关的实测约束。
+- 本项目无 CLA，贡献按 MIT 进入本项目。
