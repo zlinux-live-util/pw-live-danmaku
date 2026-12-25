@@ -18,4 +18,4 @@ useDefault = true
 [[allowlists]]
 description = 'Bilibili public, daily-rotating WBI keys used as a signature regression vector.'
 regexes = ['''\b(7cd084941338484aae1ad9425b84077c|4932caff0ff746eab6f01bf08b70ac45|ea1db124af3c7062474693fa704f4ff8)\b''']
-paths = ['''^(docs/internals\.md|tests/bili_test\.cpp)$''']
+paths = ['''^(docs/internals\.md|src/web\.rs)$''']

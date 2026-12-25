@@ -34,6 +34,11 @@ pub struct SharedState {
     pub status: String,
     pub total: u64,
     pub cap: usize,
+    /// Monotonic counter bumped whenever `messages` changes; lets the overlay reuse its snapshot
+    /// instead of cloning every message on every frame.
+    pub revision: u64,
+    /// Source of `Message::seq`.
+    pub next_seq: u64,
 }
 
 impl Default for SharedState {
@@ -45,19 +50,32 @@ impl Default for SharedState {
             status: "starting".into(),
             total: 0,
             cap: 2000,
+            revision: 0,
+            next_seq: 0,
         }
     }
 }
 
 impl SharedState {
-    pub fn push(&mut self, m: Message) {
-        self.total += 1;
+    fn append(&mut self, mut m: Message) {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        m.seq = self.next_seq;
         self.messages.push_back(m);
         while self.messages.len() > self.cap {
             self.messages.pop_front();
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
+    pub fn push(&mut self, m: Message) {
+        self.total += 1;
+        self.append(m);
+    }
+
+    /// Restores a row from history without counting it as a row published in this run.
+    pub fn push_history(&mut self, m: Message) {
+        self.append(m);
+    }
 }
 
 pub type Shared = Arc<Mutex<SharedState>>;

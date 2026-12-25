@@ -33,6 +33,7 @@ unsafe extern "C" {
     fn pw_bridge_quit(bridge: *mut PwBridgeRaw);
     fn pw_bridge_stop(bridge: *mut PwBridgeRaw);
     fn pw_bridge_error(bridge: *mut PwBridgeRaw) -> *const c_char;
+    fn pw_bridge_last_create_error() -> *const c_char;
     fn pw_bridge_destroy(bridge: *mut PwBridgeRaw);
 }
 
@@ -68,7 +69,19 @@ impl PwBridge {
         };
         let raw = unsafe { pw_bridge_create(&opt, Some(frame_cb), state_cb, user) };
         if raw.is_null() {
-            return Err("cannot create PipeWire video node".into());
+            let detail = unsafe {
+                let p = pw_bridge_last_create_error();
+                if p.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                }
+            };
+            return Err(if detail.is_empty() {
+                "cannot create PipeWire video node".into()
+            } else {
+                format!("cannot create PipeWire video node: {detail}")
+            });
         }
         Ok(Self { raw })
     }

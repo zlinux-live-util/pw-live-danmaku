@@ -16,12 +16,13 @@ use crate::state::Shared;
 use crate::stats;
 use crate::web;
 use crate::wire::wire_string;
+use crate::ws_feed::WsHub;
 
 pub struct CoreContext {
     pub opts: Options,
     pub shared: Shared,
     pub tui_tx: Option<std::sync::mpsc::Sender<Message>>,
-    pub ws_tx: Option<tokio::sync::broadcast::Sender<String>>,
+    pub ws_tx: Option<WsHub>,
     pub history: Arc<Mutex<HistoryStore>>,
     pub stop: Arc<AtomicBool>,
     pub room_id: Arc<AtomicI64>,
@@ -53,7 +54,12 @@ impl Publisher {
     }
 
     fn publish_row(&mut self, msg: Message) {
-        if self.ctx.stop.load(Ordering::Relaxed) {
+        // Shutdown is driven by dispatch_loop's top-of-loop stop check. Rows already pulled out
+        // of a merger (or an event delivered just as `stop` was set) must still be published
+        // instead of being silently dropped in the middle of a --count/signal race.
+        if self.ctx.opts.count > 0
+            && self.ctx.published.load(Ordering::Relaxed) >= i64::from(self.ctx.opts.count)
+        {
             return;
         }
         if self.ctx.opts.verbose {
@@ -68,13 +74,21 @@ impl Publisher {
         }
         if let Some(ws) = &self.ctx.ws_tx {
             let line = wire_string(&msg, self.ctx.opts.ws_rtf);
-            let _ = ws.send(line);
+            ws.publish(line);
         }
         if msg.kind != MsgKind::Paid {
-            let mut history = self.ctx.history.lock().unwrap();
             let now = now_ms();
-            if history.add(&msg, now) {
-                history.save();
+            let should_save = {
+                let mut history = self.ctx.history.lock().unwrap();
+                history.add(&msg, now)
+            };
+            if should_save {
+                // Serialization and fsync can block for milliseconds; keep them off the async
+                // dispatcher worker so heartbeats and reconnects stay responsive.
+                tokio::task::block_in_place(|| {
+                    let mut history = self.ctx.history.lock().unwrap();
+                    history.save();
+                });
             }
         }
         let n = self.ctx.published.fetch_add(1, Ordering::Relaxed) + 1;
@@ -113,10 +127,9 @@ impl Publisher {
         }
     }
 
+    /// Final flush for shutdown/disconnect. The `--count` ceiling in `publish_row` still caps
+    /// the total; rows received before `stop` are published.
     fn flush_all(&mut self) {
-        if self.ctx.stop.load(Ordering::Relaxed) {
-            return;
-        }
         if let Some(row) = self.entries.flush_all() {
             self.publish_row(row);
         }
@@ -135,6 +148,8 @@ async fn dispatch_loop(
     let mut publisher = Publisher::new(ctx);
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.tick().await;
+    let mut stop_tick = tokio::time::interval(Duration::from_millis(100));
+    stop_tick.tick().await;
     loop {
         if publisher.ctx.stop.load(Ordering::Relaxed) {
             // Flush whatever finished before stopping so --count/exit is consistent.
@@ -142,6 +157,7 @@ async fn dispatch_loop(
             break;
         }
         tokio::select! {
+            _ = stop_tick.tick() => {}
             _ = tick.tick() => {
                 publisher.flush_due();
             }
@@ -171,7 +187,10 @@ async fn dispatch_loop(
                         let mut shared = publisher.ctx.shared.lock().unwrap();
                         shared.status = text;
                     }
-                    None => break,
+                    None => {
+                        publisher.flush_all();
+                        break;
+                    }
                 }
             }
         }
@@ -186,11 +205,30 @@ impl CoreContext {
     }
 }
 
-/// Starts the background source, dispatcher, stats poller and seconds timer. The returned join
-/// handle is intentionally detached; shutdown is driven by `stop` and the PipeWire/TUI loops.
-pub fn spawn(runtime: &tokio::runtime::Runtime, ctx: CoreContext) {
+/// Handles for the two tasks that must finish before the main thread snapshots final rows and
+/// saves history: the dispatcher (which owns the pending merge flush) and the source (which
+/// for the official source performs `/v2/app/end` cleanup).
+pub struct CoreTasks {
+    dispatch: tokio::task::JoinHandle<()>,
+    source: tokio::task::JoinHandle<()>,
+}
+
+impl CoreTasks {
+    /// Waits for stop-driven shutdown of the dispatcher and source, bounded so a wedged network
+    /// call cannot keep the process alive forever.
+    pub fn wait(&mut self, runtime: &tokio::runtime::Runtime, timeout: Duration) {
+        runtime.block_on(async {
+            let _ = tokio::time::timeout(timeout, &mut self.dispatch).await;
+            let _ = tokio::time::timeout(timeout, &mut self.source).await;
+        });
+    }
+}
+
+/// Starts the background source, dispatcher, stats poller and seconds timer. Shutdown is driven
+/// by `stop`; callers await `CoreTasks::wait` before taking the final snapshot/saving history.
+pub fn spawn(runtime: &tokio::runtime::Runtime, ctx: CoreContext) -> Option<CoreTasks> {
     if ctx.opts.demo {
-        return;
+        return None;
     }
     let (tx, rx) = unbounded_channel::<SourceEvent>();
     let dispatch_ctx = CoreContext {
@@ -203,7 +241,7 @@ pub fn spawn(runtime: &tokio::runtime::Runtime, ctx: CoreContext) {
         room_id: ctx.room_id.clone(),
         published: ctx.published.clone(),
     };
-    runtime.spawn(dispatch_loop(rx, dispatch_ctx));
+    let dispatch = runtime.spawn(dispatch_loop(rx, dispatch_ctx));
 
     stats::spawn_poller(ctx.shared.clone(), ctx.room_id.clone(), ctx.stop.clone());
 
@@ -217,22 +255,32 @@ pub fn spawn(runtime: &tokio::runtime::Runtime, ctx: CoreContext) {
             room_id.store(n, Ordering::Relaxed);
         }
     }
-    match ctx.opts.source.as_str() {
+    let source = match ctx.opts.source.as_str() {
         "official" => {
             let ak = ctx.opts.access_key_id.clone();
             let sk = ctx.opts.access_key_secret.clone();
             let pid = ctx.opts.project_id;
             let code = ctx.opts.identity_code.clone();
+            let expected_room = ctx.opts.room.trim().parse::<i64>().ok().filter(|n| *n > 0);
+            let verbose = ctx.opts.verbose;
             runtime.spawn(official::run_official(
-                ak, sk, pid, code, tx_source, stop, room_id,
-            ));
+                ak,
+                sk,
+                pid,
+                code,
+                tx_source,
+                stop,
+                room_id,
+                expected_room,
+                verbose,
+            ))
         }
         _ => {
             let cookie = ctx.opts.cookie.clone();
             let room = ctx.opts.room.clone();
-            runtime.spawn(web::run_web(cookie, room, tx_source, stop, room_id));
+            runtime.spawn(web::run_web(cookie, room, tx_source, stop, room_id))
         }
-    }
+    };
 
     if ctx.opts.seconds > 0 {
         let stop = ctx.stop.clone();
@@ -242,4 +290,5 @@ pub fn spawn(runtime: &tokio::runtime::Runtime, ctx: CoreContext) {
             stop.store(true, Ordering::Relaxed);
         });
     }
+    Some(CoreTasks { dispatch, source })
 }

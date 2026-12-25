@@ -22,10 +22,10 @@
 | `stats.rs` | 观众数据：解析房间页内嵌的 Neptune JSON、`get_info` 在线数兜底、解析 `WATCHED_CHANGE` / `ONLINE_RANK_COUNT` / `ONLINE_RANK_V3` 等 WS 命令，以及 20 秒轮询线程 |
 | `state.rs` | `SharedState`（最近消息、`RoomStats`、连接状态）与 `Shared = Arc<Mutex<SharedState>>` |
 | `core.rs` | 源事件分发、发布行（写入 `Shared`、TUI 通道、`--ws` 广播、历史）、合并器定时 flush、秒数计时 |
-| `wire.rs` | `--ws` 的 v1 制表符帧编码与 Resonite RTF 标签；TUI 使用的纯文本投影 |
+| `wire.rs` | `--ws` 的 v1 制表符帧编码（含转义/RTF 标签）与 TUI 使用的 `Line` 投影；单测覆盖编码与投影 |
 | `ws_feed.rs` | 回环 `127.0.0.1` 上的 tokio-tungstenite WebSocket 服务端 |
 | `history.rs` | 历史 JSON 的读取、节流原子写与恢复 |
-| `protocol_line.rs` + `render_tui.rs` | TUI 的 v1 行解析、RTF 样式解析、宽度折行和行渲染 |
+| `protocol_line.rs` + `render_tui.rs` | TUI 的 `Line` 类型与 RTF 样式解析（`render_tui.rs`），以及宽度折行和行渲染 |
 | `images_tui.rs` | TUI 头像后台下载线程与 ratatui-image 协议选择 |
 | `tui.rs` | ratatui 终端界面：顶栏状态、右上角观众数据、滚动回看、按键与图片开关 |
 | `overlay.rs` | CPUI 离屏渲染器：透明目标、聊天行、置顶醒目留言卡片、头像图片缓存、BGRA 快照拷贝 |
@@ -87,9 +87,11 @@ fontconfig 与 OpenSSL（`native-tls`）。没有 Makefile、没有 systemd 安�
 cargo test
 ```
 
-单元测试内嵌在对应模块的 `#[cfg(test)] mod tests` 中（当前 17 个）：历史文件往返与 UTC 时间格式、
-v1 行解析与 RTF/`noparse`/alpha 处理、TUI 渲染、折行、金额/时长/大航海格式化、头像颜色稳定性与滚动
-边界。端到端检查：
+单元测试内嵌在对应模块的 `#[cfg(test)] mod tests` 中（当前 39 个，另有 1 个忽略的离屏渲染基准）：
+历史文件往返、容量保留最新行、房间隔离与 4 MB 落盘裁剪、UTC 时间格式，v1 帧编码与 RTF/`noparse`/alpha 处理，官方 API 签名向量、
+鉴权回包解析（明文/压缩）、IPv6 WSS URL，WBI mixin 向量，web 守卫等级、帧解析与嵌套压缩解包，
+房间页统计解析，protobuf 长度溢出防护，配置范围与合并窗口钳制，TUI 渲染/折行/金额与时长格式化/
+头像颜色与滚动边界，以及 overlay 的置顶 SC 过期与协商尺寸重排。端到端检查：
 
 ```bash
 cargo run -- --demo --dump /tmp/demo.png

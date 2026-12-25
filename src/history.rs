@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,6 +13,7 @@ use crate::model::{Fragment, FragmentKind, Message, MsgKind, UserType};
 
 const MAX_FIELD_BYTES: usize = 4096;
 const MAX_FILE_BYTES: u64 = 4 << 20;
+const MAX_PARTS: usize = 64;
 const FORMAT: i64 = 1;
 const FLUSH_ROWS: usize = 8;
 const FLUSH_MS: i64 = 2000;
@@ -29,21 +30,19 @@ pub struct HistoryStore {
 
 impl HistoryStore {
     pub fn default_path() -> String {
-        let base = if let Ok(state) = env::var("XDG_STATE_HOME") {
-            if state.starts_with('/') {
-                state
-            } else {
-                return String::new();
+        if let Ok(state) = env::var("XDG_STATE_HOME") {
+            let base = state.trim_end_matches('/');
+            if state.starts_with('/') && !base.is_empty() {
+                return format!("{base}/pw-live-danmaku/history.json");
             }
-        } else if let Ok(home) = env::var("HOME") {
-            if home.is_empty() {
-                return String::new();
+        }
+        if let Ok(home) = env::var("HOME") {
+            if !home.is_empty() {
+                let base = home.trim_end_matches('/');
+                return format!("{base}/.local/state/pw-live-danmaku/history.json");
             }
-            format!("{home}/.local/state")
-        } else {
-            return String::new();
-        };
-        format!("{base}/pw-live-danmaku/history.json")
+        }
+        String::new()
     }
 
     pub fn new(path: impl Into<String>, capacity: usize) -> Self {
@@ -61,21 +60,12 @@ impl HistoryStore {
     }
 
     pub fn set_room(&mut self, room: &str) {
-        self.room = room.to_owned();
-    }
-
-    #[allow(dead_code)]
-    pub fn enabled(&self) -> bool {
-        self.enabled
-    }
-
-    #[allow(dead_code)]
-    pub fn path(&self) -> &str {
-        &self.path
+        // Clip here so the saved file and the restore comparison always use the same value.
+        self.room = clip(room.trim());
     }
 
     pub fn add(&mut self, m: &Message, now_ms: i64) -> bool {
-        if !self.enabled {
+        if !self.enabled || self.room.is_empty() {
             return false;
         }
         self.items.push_back(m.clone());
@@ -94,20 +84,27 @@ impl HistoryStore {
     }
 
     pub fn restore(&mut self) -> Vec<Message> {
-        if !self.enabled {
+        if !self.enabled || self.room.is_empty() {
+            // Unknown room: do not read or merge another room's file (docs/history.md).
             return Vec::new();
         }
-        let Ok(bytes) = fs::metadata(&self.path).map(|m| m.len()) else {
+        let Ok(file) = fs::File::open(&self.path) else {
             return Vec::new();
         };
-        if bytes > MAX_FILE_BYTES {
+        // Bounded read: never trust that the file is still the size metadata reported.
+        let mut text = String::new();
+        if file
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_string(&mut text)
+            .is_err()
+        {
+            eprintln!("[history] ignoring {}: unreadable", self.path);
+            return Vec::new();
+        }
+        if text.len() as u64 > MAX_FILE_BYTES {
             eprintln!("[history] ignoring {}: file too large", self.path);
             return Vec::new();
         }
-        let text = match fs::read_to_string(&self.path) {
-            Ok(t) => t,
-            Err(_) => return Vec::new(),
-        };
         let root: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
             Err(e) => {
@@ -125,7 +122,7 @@ impl HistoryStore {
             return Vec::new();
         }
         let file_room = root.get("room").and_then(Value::as_str).unwrap_or("");
-        if !self.room.is_empty() && !file_room.is_empty() && file_room != self.room {
+        if file_room != self.room {
             eprintln!(
                 "[history] ignoring {}: it holds room {}, this run is {}",
                 self.path, file_room, self.room
@@ -140,18 +137,25 @@ impl HistoryStore {
                 }
             }
         }
+        // Keep only the newest `capacity` rows, matching what `add` retains in memory.
+        if past.len() > self.capacity {
+            past.drain(..past.len() - self.capacity);
+        }
         // Seed the window so a short run does not shrink the history on the next restart.
         for m in past.iter().rev() {
             self.items.push_front(m.clone());
         }
         while self.items.len() > self.capacity {
-            self.items.pop_back();
+            self.items.pop_front();
+        }
+        if !past.is_empty() {
+            eprintln!("[history] restored {} row(s) from {}", past.len(), self.path);
         }
         past
     }
 
     pub fn save(&mut self) {
-        if !self.enabled || self.unsaved == 0 {
+        if !self.enabled || self.unsaved == 0 || self.room.is_empty() {
             return;
         }
         let saved = SystemTime::now()
@@ -159,15 +163,48 @@ impl HistoryStore {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let stamp = format_utc(saved);
-        let messages: Vec<Value> = self.items.iter().map(write_message).collect();
-        let doc = json!({
-            "format": FORMAT,
-            "saved": stamp,
-            "room": self.room,
-            "messages": messages,
-        });
-        let mut text = serde_json::to_string(&doc).unwrap_or_else(|_| "{}".into());
-        text.push('\n');
+        // restore() rejects files above MAX_FILE_BYTES, so never write one. Serialize each row
+        // once, then keep the longest newest suffix that fits the exact byte budget; drop the
+        // discarded oldest rows from the in-memory window too.
+        let room_json =
+            serde_json::to_string(&self.room).unwrap_or_else(|_| "\"\"".into());
+        let prefix = format!(
+            "{{\"format\":{FORMAT},\"saved\":\"{stamp}\",\"room\":{room_json},\"messages\":["
+        );
+        let suffix = "]}\n";
+        let budget = (MAX_FILE_BYTES as usize).saturating_sub(prefix.len() + suffix.len());
+        let rendered: Vec<String> = self
+            .items
+            .iter()
+            .map(|m| {
+                serde_json::to_string(&write_message(m)).unwrap_or_else(|_| "null".into())
+            })
+            .collect();
+        let mut used = 0usize;
+        let mut keep_from = rendered.len();
+        for i in (0..rendered.len()).rev() {
+            let comma = usize::from(keep_from < rendered.len());
+            let add = rendered[i].len() + comma;
+            if add > budget.saturating_sub(used) {
+                break;
+            }
+            used += add;
+            keep_from = i;
+        }
+        if keep_from > 0 {
+            for _ in 0..keep_from {
+                self.items.pop_front();
+            }
+        }
+        let mut text = String::with_capacity(prefix.len() + used + suffix.len());
+        text.push_str(&prefix);
+        for (i, message) in rendered[keep_from..].iter().enumerate() {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push_str(message);
+        }
+        text.push_str(suffix);
         if let Some(parent) = Path::new(&self.path).parent() {
             if let Err(e) = fs::create_dir_all(parent) {
                 eprintln!(
@@ -189,6 +226,7 @@ impl HistoryStore {
         match write() {
             Ok(()) => self.unsaved = 0,
             Err(e) => {
+                let _ = fs::remove_file(&tmp);
                 eprintln!("[history] disabling history: cannot write {}: {e}", self.path);
                 self.enabled = false;
             }
@@ -229,11 +267,12 @@ fn write_message(m: &Message) -> Value {
     let parts: Vec<Value> = m
         .parts
         .iter()
+        .take(MAX_PARTS)
         .map(|f| {
             json!({
                 "emote": if f.kind == FragmentKind::Emote { 1 } else { 0 },
                 "text": clip(&f.text),
-                "url": f.url,
+                "url": clip(&f.url),
                 "px": f.px,
                 "verb": f.verb,
             })
@@ -244,14 +283,14 @@ fn write_message(m: &Message) -> Value {
         "type": m.user_type.name(),
         "user": clip(&m.user),
         "color": m.user_color,
-        "avatar": m.avatar_url,
+        "avatar": clip(&m.avatar_url),
         "ts": m.ts_ms,
-        "amount": m.amount,
+        "amount": clip(&m.amount),
         "amountValue": m.amount_value,
         "durationMs": m.duration_ms,
         "guardLevel": m.guard_level,
         "count": m.count,
-        "mergeKey": m.merge_key,
+        "mergeKey": clip(&m.merge_key),
         "parts": parts,
     })
 }
@@ -316,5 +355,135 @@ mod tests {
         assert_eq!(back.parts.len(), 2);
         assert!(back.parts[0].verb);
         assert_eq!(back.parts[1].kind, FragmentKind::Emote);
+    }
+
+    #[test]
+    fn restore_keeps_newest_rows_and_respects_capacity() {
+        let mut doc_messages = Vec::new();
+        for name in ["u1", "u2", "u3", "u4", "u5"] {
+            let mut m = Message::default();
+            m.user = name.into();
+            doc_messages.push(write_message(&m));
+        }
+        let doc = json!({
+            "format": 1,
+            "saved": "2026-01-01T00:00:00Z",
+            "room": "1",
+            "messages": doc_messages,
+        });
+        let path = std::env::temp_dir().join(format!(
+            "pw-live-danmaku-history-test-{}-{}.json",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, doc.to_string()).unwrap();
+        let mut h = HistoryStore::new(path.to_string_lossy().into_owned(), 2);
+        h.set_room("1");
+        let past = h.restore();
+        assert_eq!(past.len(), 2);
+        assert_eq!(past[0].user, "u4");
+        assert_eq!(past[1].user, "u5");
+
+        let mut fresh = Message::default();
+        fresh.user = "new".into();
+        assert!(h.add(&fresh, 1));
+        h.save();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let users: Vec<&str> = saved["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["user"].as_str().unwrap())
+            .collect();
+        assert_eq!(users, vec!["u5", "new"]);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn restore_requires_matching_known_room() {
+        let mut m = Message::default();
+        m.user = "u".into();
+        let doc = json!({"format": 1, "saved": "x", "room": "111", "messages": [write_message(&m)]});
+        let path = std::env::temp_dir().join(format!(
+            "pw-live-danmaku-history-room-test-{}-{}.json",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, doc.to_string()).unwrap();
+        let path_s = path.to_string_lossy().into_owned();
+
+        let mut unknown = HistoryStore::new(path_s.clone(), 5);
+        assert!(unknown.restore().is_empty());
+        let fresh_msg = Message::default();
+        assert!(!unknown.add(&fresh_msg, 1));
+        unknown.save();
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"room\":\"111\""));
+        unknown.set_room("222");
+        assert!(unknown.restore().is_empty());
+        unknown.set_room("111");
+        assert_eq!(unknown.restore().len(), 1);
+
+        // A very long room string is clipped consistently on set_room and in the saved file.
+        let long_room = format!("{}x", "r".repeat(MAX_FIELD_BYTES + 100));
+        let mut long = HistoryStore::new(path_s.clone(), 5);
+        long.set_room(&long_room);
+        let fresh = Message::default();
+        assert!(long.add(&fresh, 1));
+        long.save();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let saved_room = saved["room"].as_str().unwrap();
+        assert_eq!(saved_room.len(), MAX_FIELD_BYTES);
+        let mut again = HistoryStore::new(path_s, 5);
+        again.set_room(&long_room);
+        assert_eq!(again.restore().len(), 1);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_trims_oldest_rows_to_file_limit() {
+        let path = std::env::temp_dir().join(format!(
+            "pw-live-danmaku-history-cap-test-{}-{}.json",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut h = HistoryStore::new(path.to_string_lossy().into_owned(), 20);
+        h.set_room("1");
+        let mut big_parts = Vec::new();
+        for _ in 0..MAX_PARTS {
+            big_parts.push(Fragment {
+                kind: FragmentKind::Text,
+                text: "x".repeat(MAX_FIELD_BYTES),
+                url: "y".repeat(MAX_FIELD_BYTES),
+                px: 0,
+                verb: false,
+            });
+        }
+        for i in 0..10 {
+            let mut m = Message::default();
+            m.user = format!("u{i}");
+            m.parts = big_parts.clone();
+            h.add(&m, i);
+        }
+        h.save();
+        let bytes = fs::read(&path).unwrap();
+        assert!(bytes.len() <= MAX_FILE_BYTES as usize);
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        let arr = doc["messages"].as_array().unwrap();
+        assert!(!arr.is_empty(), "newest rows should still fit");
+        assert!(arr.len() < 10, "oldest rows should have been dropped");
+        assert_eq!(arr.last().unwrap()["user"], "u9");
+        assert!(arr.iter().all(|v| v["user"] != "u0"));
+        let _ = fs::remove_file(&path);
     }
 }

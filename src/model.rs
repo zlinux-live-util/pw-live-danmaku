@@ -138,6 +138,9 @@ pub struct Message {
     pub count: i64,
     pub merge_key: String,
     pub ts_ms: i64,
+    /// Process-local unique sequence number assigned when the row enters `SharedState`.
+    /// Not persisted in history; used to deduplicate pinned overlay cards.
+    pub seq: u64,
 }
 
 impl Default for Message {
@@ -156,6 +159,7 @@ impl Default for Message {
             count: 0,
             merge_key: String::new(),
             ts_ms: 0,
+            seq: 0,
         }
     }
 }
@@ -273,7 +277,7 @@ impl EntryMerger {
         if self.pending == 0 {
             self.head = entry;
         }
-        self.pending += 1;
+        self.pending = self.pending.saturating_add(1);
         self.flush(now_ms)
     }
 
@@ -283,7 +287,7 @@ impl EntryMerger {
         }
         let out = self.flush_all()?;
         if self.window_ms > 0 {
-            self.next_row_at_ms = now_ms + self.window_ms;
+            self.next_row_at_ms = now_ms.saturating_add(self.window_ms);
         }
         Some(out)
     }
@@ -339,18 +343,22 @@ impl GiftMerger {
             out.push(gift);
             return;
         }
+        // Emit runs whose window already elapsed before deciding whether this gift joins one.
+        // Otherwise a gift arriving just after expiry but before the 250 ms flush tick would
+        // extend the old window instead of starting a new row.
+        self.flush(now_ms, out, false);
         let count = if gift.count > 0 { gift.count } else { 1 };
         let key = Self::key_of(&gift);
         let run = self.runs.entry(key).or_insert_with(|| GiftRun {
             row: gift.clone(),
             total: 0,
-            due_at_ms: now_ms + self.window_ms,
+            due_at_ms: now_ms.saturating_add(self.window_ms),
         });
         if run.total == 0 {
             run.row = gift;
-            run.due_at_ms = now_ms + self.window_ms;
+            run.due_at_ms = now_ms.saturating_add(self.window_ms);
         }
-        run.total += count;
+        run.total = run.total.saturating_add(count);
     }
 
     pub fn flush(&mut self, now_ms: i64, out: &mut Vec<Message>, ignore_window: bool) {

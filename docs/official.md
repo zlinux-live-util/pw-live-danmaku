@@ -70,7 +70,7 @@ official {
 | `LIVE_OPEN_PLATFORM_LIKE` | 点赞 | `uname`、`uface`、`like_text`、`timestamp` |
 | `LIVE_OPEN_PLATFORM_LIVE_ROOM_ENTER` | 入场（合并成一行） | `uname`、`timestamp`；按 `--entry-merge` 合并 |
 
-以下命令不画行，只记录到 `last event`：`LIVE_OPEN_PLATFORM_DM_MIRROR`（跨房弹幕，平台明确建议不显示
+以下命令不画行，程序直接忽略：`LIVE_OPEN_PLATFORM_DM_MIRROR`（跨房弹幕，平台明确建议不显示
 发送人）、`LIVE_OPEN_PLATFORM_LIVE_START` / `LIVE_END`、`LIVE_OPEN_PLATFORM_SUPER_CHAT_DEL`。
 `LIVE_OPEN_PLATFORM_INTERACTION_END` 表示当前 `game_id` 已失效、平台停止推流：程序记录状态并停止，
 随后照常调用 end 接口收尾。

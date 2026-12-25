@@ -7,7 +7,8 @@
 
 use std::collections::HashSet;
 use std::io::Cursor;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -21,19 +22,25 @@ const MAX_AVATAR_BYTES: u64 = 2 * 1024 * 1024;
 const AVATAR_PIXELS: u32 = 64;
 const AVATAR_COLS: u16 = 2;
 const AVATAR_ROWS: u16 = 1;
+const REQUEST_QUEUE: usize = 64;
 
 pub struct ImageWorker {
-    request_tx: Sender<String>,
+    request_tx: SyncSender<String>,
     result_rx: Receiver<(String, Result<Protocol, String>)>,
     requested: HashSet<String>,
+    /// Shared with the worker so queued requests that scrolled out of the window can be skipped
+    /// without spending the 6 s fetch timeout on them.
+    active: Arc<Mutex<HashSet<String>>>,
 }
 
 impl ImageWorker {
     /// Spawns the fetcher/encoder thread. `picker` is cloned into it so image protocols are built
     /// off the UI thread.
     pub fn spawn(picker: Picker) -> Self {
-        let (request_tx, request_rx) = mpsc::channel::<String>();
+        let (request_tx, request_rx) = mpsc::sync_channel::<String>(REQUEST_QUEUE);
         let (result_tx, result_rx) = mpsc::channel::<(String, Result<Protocol, String>)>();
+        let active: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let worker_active = Arc::clone(&active);
 
         thread::spawn(move || {
             // ureq defaults to its Rustls provider even when only the native-tls feature is
@@ -48,6 +55,13 @@ impl ImageWorker {
                 .build()
                 .into();
             while let Ok(url) = request_rx.recv() {
+                let still_wanted = worker_active
+                    .lock()
+                    .map(|set| set.contains(&url))
+                    .unwrap_or(false);
+                if !still_wanted {
+                    continue;
+                }
                 let result = fetch_avatar(&agent, &url)
                     .and_then(|image| {
                         let image = image.resize_to_fill(
@@ -73,16 +87,45 @@ impl ImageWorker {
             request_tx,
             result_rx,
             requested: HashSet::new(),
+            active,
         }
     }
 
-    /// Queues a URL once. Repeated avatars in a chat (especially masked names) share one fetch.
-    pub fn request(&mut self, url: &str) {
+    /// Queues a URL once. Returns false when the bounded queue is full and the URL should be
+    /// retried later. Repeated avatars in a chat (especially masked names) share one fetch.
+    pub fn request(&mut self, url: &str) -> bool {
         if url.is_empty() || self.requested.contains(url) {
-            return;
+            return true;
         }
         self.requested.insert(url.to_owned());
-        let _ = self.request_tx.send(url.to_owned());
+        if let Ok(mut active) = self.active.lock() {
+            active.insert(url.to_owned());
+        }
+        match self.request_tx.try_send(url.to_owned()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.forget(url);
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                // Worker is gone; keep the URL marked so we do not spin requesting it.
+                true
+            }
+        }
+    }
+
+    pub fn forget(&mut self, url: &str) {
+        self.requested.remove(url);
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(url);
+        }
+    }
+
+    pub fn forget_all(&mut self) {
+        self.requested.clear();
+        if let Ok(mut active) = self.active.lock() {
+            active.clear();
+        }
     }
 
     pub fn try_recv(&self) -> Option<(String, Result<Protocol, String>)> {

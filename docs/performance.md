@@ -84,3 +84,18 @@ fontconfig 缓存，属于系统级共享页，不会与其它进程重复占用
       video/x-raw,format=BGRA ! filesink location=/tmp/frames.raw
   ls -l /tmp/frames.raw        # 实测 17280000 = 10 × 480 × 900 × 4，逐字节吻合
   ```
+
+## 当前 Rust / CPUI 实现（2026-12）
+
+统一 Rust 版本不再使用「静态层 + 增量移位」，而是由 CPUI 的 `Offscreen` 每帧重新布局、绘制到透明
+BGRA 快照。消息快照按 `SharedState.revision` 缓存，只有新消息到达时才克隆；帧回调在无新消息时复用
+`Arc<Vec<Message>>`。`cargo test --release overlay::bench::bench_overlay_render -- --ignored --nocapture`
+在本机（480×1080、默认字体、release）测得：
+
+```text
+static frames:            avg 0.338 ms  p50 0.333 ms  p95 0.369 ms
+new message every frame:  avg 0.697 ms  p50 0.693 ms  p95 0.735 ms
+```
+
+测试环境与上表 C++ 数据不可逐项对比；这组数字只说明当前帧成本仍在亚毫秒级，30 fps 下约 2% 单核。
+TUI 的折行结果按消息 id 缓存，只有新行或终端宽度变化时重排。

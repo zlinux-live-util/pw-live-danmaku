@@ -162,7 +162,7 @@ An anonymous web connection masks nicknames. To get real names, save a browser c
 | `--font NAME`, `--font-size N`, `--card-font-size N`, `--font-file PATH` | | Fonts (chain, sizes in px, extra files) |
 | `--entry-merge MS` / `--gift-merge MS` | `5000` / `3000` | Merge windows in ms; `0` disables |
 | `--history N` | `0` | Rows kept on disk and restored into the window |
-| `--history-file PATH`, `--history-label TEXT` | | History path and label |
+| `--history-file PATH`, `--history-label TEXT` | | History path; legacy divider label (parsed, not drawn) |
 | `--ws [PORT]` / `--ws-rtf` | off / off | Loopback WebSocket feed on `127.0.0.1` (default port `8765`) and rich-text mode |
 | `--demo` | | Fixed sample messages, no network |
 | `--dump FILE` | | Render one frame to PNG and exit |

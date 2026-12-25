@@ -6,6 +6,9 @@
 
 修改代码前先读本文。以下每条都来自实机验证，而非文档转述；其中若干条官方文档没有记载，或社区文档描述与实际行为不符。
 
+> 注：文中出现的 `src/bili.cpp`、`main.cpp`、`broadcast.cpp`、`tests/bili_test.cpp`、`PanelTokens` 等
+> 路径属于已被替换的早期 C++ 实现，仅作为历史记录保留；当前 Rust 实现与测试见 `src/` 与 `docs/development.md`。
+
 本文与项目代码均在 LLM 辅助下编写。所有结论都经过实机复现——未经复现的推测不收录，因此每项都附有可重跑的对照数据或命令。
 
 同目录另有四篇：跨重启的历史 [history.md](history.md)、性能 [performance.md](performance.md)、凭据 [cookies.md](cookies.md)、开发与构建 [development.md](development.md)。

@@ -117,7 +117,7 @@ fn gift_text(m: &Message) -> (String, String) {
 
 fn amount_cents(m: &Message) -> i64 {
     if m.amount_value > 0 {
-        m.amount_value * 100
+        m.amount_value.saturating_mul(100)
     } else {
         0
     }
@@ -249,3 +249,117 @@ pub fn gift_verb_and_name(m: &Message) -> (String, String) {
     (verb, name)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Fragment;
+
+    fn text_msg(user: &str, content: &str) -> Message {
+        let mut m = Message::default();
+        m.user = user.into();
+        m.parts.push(Fragment::text(content));
+        m
+    }
+
+    #[test]
+    fn plain_chat_replaces_controls_and_keeps_empty_avatar_field() {
+        let m = text_msg("a\tb\nc", "hi\x01<p>");
+        assert_eq!(wire_string(&m, false), "1\ta b c\thi <p>\t");
+    }
+
+    #[test]
+    fn rtf_chat_escapes_less_than_in_user_and_content() {
+        let m = text_msg("甲<乙", "x<y");
+        assert_eq!(
+            wire_string(&m, true),
+            "1\t<color=#9AA0A6>甲<noparse=1><乙</color>\tx<noparse=1><y\t"
+        );
+    }
+
+    #[test]
+    fn gift_row_splits_verb_name_and_count() {
+        let mut m = Message::default();
+        m.kind = MsgKind::Gift;
+        m.user = "氧".into();
+        m.avatar_url = "https://x/a.jpg".into();
+        m.parts.push(Fragment::verb("投喂 "));
+        m.parts.push(Fragment::emote("人气票", "https://x/g.png", 0));
+        let m = m.with_count(3);
+        assert_eq!(
+            wire_string(&m, false),
+            "2\t氧\t投喂\t人气票\t3\thttps://x/a.jpg"
+        );
+        assert_eq!(
+            wire_string(&m, true),
+            "2\t<color=#9AA0A6>氧</color>\t<color=#F5C542>投喂</color>\t<color=#FB7299>人气票</color>\t3\thttps://x/a.jpg"
+        );
+    }
+
+    #[test]
+    fn paid_row_uses_cents_and_duration() {
+        let mut m = Message::default();
+        m.kind = MsgKind::Paid;
+        m.user = "五条悟".into();
+        m.amount_value = 30;
+        m.duration_ms = 60_000;
+        m.parts.push(Fragment::text("hi"));
+        assert_eq!(wire_string(&m, false), "3\t五条悟\t60000\t3000\thi\t");
+        m.amount_value = i64::MAX;
+        assert_eq!(amount_cents(&m), i64::MAX);
+    }
+
+    #[test]
+    fn ambient_rtf_row_is_dimmed() {
+        let mut m = Message::default();
+        m.kind = MsgKind::Entry;
+        m.user = "l***".into();
+        m.parts.push(Fragment::text("进入了直播间"));
+        assert_eq!(
+            wire_string(&m, true),
+            "5\t<alpha=#80><color=#9AA0A6>l***</color></alpha>\t1\t<alpha=#80>进入了直播间</alpha>\t"
+        );
+    }
+
+    #[test]
+    fn to_line_projects_gift_and_paid_fields() {
+        let mut gift = Message::default();
+        gift.kind = MsgKind::Gift;
+        gift.user = "u".into();
+        gift.parts.push(Fragment::verb("投喂 "));
+        gift.parts.push(Fragment::text("人气票"));
+        gift = gift.with_count(4);
+        match to_line(&gift) {
+            Line::Gift {
+                user,
+                verb,
+                gift,
+                count,
+                ..
+            } => {
+                assert_eq!(user, "u");
+                assert_eq!(verb, "投喂");
+                assert_eq!(gift, "人气票");
+                assert_eq!(count, 4);
+            }
+            _ => panic!("expected gift line"),
+        }
+
+        let mut paid = Message::default();
+        paid.kind = MsgKind::Paid;
+        paid.user = "p".into();
+        paid.amount_value = 5;
+        paid.duration_ms = 1500;
+        match to_line(&paid) {
+            Line::SuperChat {
+                amount_cents,
+                duration_ms,
+                ..
+            } => {
+                assert_eq!(amount_cents, 500);
+                assert_eq!(duration_ms, 1500);
+            }
+            _ => panic!("expected super chat line"),
+        }
+    }
+}

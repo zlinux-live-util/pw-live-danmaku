@@ -33,10 +33,20 @@ struct pw_bridge {
   char error[1024];
 };
 
+// `pw_bridge_create` has no bridge object to store an error in when construction fails.
+// Keep the message in a thread-local slot so the Rust caller can retrieve it after a nullptr
+// return instead of losing the exception text.
+static thread_local char g_create_error[1024] = "";
+
 static void set_error(pw_bridge* bridge, const char* msg) {
   if (!bridge) return;
   std::strncpy(bridge->error, msg ? msg : "unknown error", sizeof(bridge->error) - 1);
   bridge->error[sizeof(bridge->error) - 1] = '\0';
+}
+
+static void set_create_error(const char* msg) {
+  std::strncpy(g_create_error, msg ? msg : "unknown error", sizeof(g_create_error) - 1);
+  g_create_error[sizeof(g_create_error) - 1] = '\0';
 }
 
 pw_bridge* pw_bridge_create(const pw_bridge_options* opt, pw_bridge_frame_cb frame_cb,
@@ -62,22 +72,23 @@ pw_bridge* pw_bridge_create(const pw_bridge_options* opt, pw_bridge_frame_cb fra
     o.onStreaming = [bridge](bool streaming) {
       if (bridge->state_cb) bridge->state_cb(streaming ? 1 : 0, bridge->user);
     };
-    o.verbose = o.verbose;
     pwvideo::FrameProvider provider = [bridge](uint8_t* dst, int stride, int w, int h) {
       if (bridge->frame_cb) bridge->frame_cb(dst, stride, w, h, bridge->user);
     };
     bridge->node = std::make_unique<pwvideo::VideoNode>(o, provider);
   } catch (const std::exception& e) {
-    set_error(bridge, e.what());
+    set_create_error(e.what());
     delete bridge;
     return nullptr;
   } catch (...) {
-    set_error(bridge, "unknown error creating video node");
+    set_create_error("unknown error creating video node");
     delete bridge;
     return nullptr;
   }
   return bridge;
 }
+
+const char* pw_bridge_last_create_error() { return g_create_error; }
 
 int pw_bridge_start(pw_bridge* bridge) {
   if (!bridge || !bridge->node) return -1;

@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use crate::event::SourceEvent;
 use crate::http_util::{DEFAULT_UA, agent};
 use crate::model::{Fragment, Message, MsgKind, UserType, https_url, split_fragments};
-use crate::web::{decompress, next_packet, put_header};
+use crate::web::{for_each_json, next_packet, put_header};
 
 const API_BASE: &str = "https://live-open.biliapi.com";
 
@@ -29,6 +29,10 @@ fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn secs_to_ms(v: i64) -> i64 {
+    v.max(0).saturating_mul(1000)
 }
 
 fn md5_hex(data: &[u8]) -> String {
@@ -224,8 +228,11 @@ fn parse_official_message(json: &Value) -> Option<Message> {
     let d = json.get("data").unwrap_or(&Value::Null);
     let mut out = Message::default();
     let i64v = |v: Option<&Value>| -> i64 {
-        v.and_then(|x| x.as_i64().or_else(|| x.as_u64().map(|n| n as i64)))
-            .unwrap_or(0)
+        v.and_then(|x| {
+            x.as_i64()
+                .or_else(|| x.as_u64().map(|n| i64::try_from(n).unwrap_or(i64::MAX)))
+        })
+        .unwrap_or(0)
     };
     let strv = |v: &Value, key: &str| -> String {
         v.get(key).and_then(Value::as_str).unwrap_or("").to_owned()
@@ -238,7 +245,7 @@ fn parse_official_message(json: &Value) -> Option<Message> {
         }
         out.kind = MsgKind::Text;
         out.avatar_url = https_url(&strv(d, "uface"));
-        out.ts_ms = i64v(d.get("timestamp")) * 1000;
+        out.ts_ms = secs_to_ms(i64v(d.get("timestamp")));
         if i64v(d.get("is_admin")) == 1 {
             out.user_type = UserType::Moderator;
         } else if i64v(d.get("guard_level")) > 0 {
@@ -265,7 +272,7 @@ fn parse_official_message(json: &Value) -> Option<Message> {
         }
         out.kind = MsgKind::Gift;
         out.avatar_url = https_url(&strv(d, "uface"));
-        out.ts_ms = i64v(d.get("timestamp")) * 1000;
+        out.ts_ms = secs_to_ms(i64v(d.get("timestamp")));
         out.parts.push(Fragment::verb("投喂 "));
         out.parts
             .push(Fragment::emote(gift_name.clone(), https_url(&strv(d, "gift_icon")), 0));
@@ -291,9 +298,13 @@ fn parse_official_message(json: &Value) -> Option<Message> {
         });
         let start = i64v(d.get("start_time"));
         let end = i64v(d.get("end_time"));
-        out.ts_ms = (if start > 0 { start } else { i64v(d.get("timestamp")) }) * 1000;
+        out.ts_ms = secs_to_ms(if start > 0 {
+            start
+        } else {
+            i64v(d.get("timestamp"))
+        });
         if end > start && start > 0 {
-            out.duration_ms = (end - start) * 1000;
+            out.duration_ms = end.saturating_sub(start).saturating_mul(1000);
         }
         let rmb = i64v(d.get("rmb"));
         if rmb > 0 {
@@ -315,9 +326,9 @@ fn parse_official_message(json: &Value) -> Option<Message> {
             out.user = strv(d, "uname");
         }
         out.avatar_url = https_url(&strv(user, "uface"));
-        out.ts_ms = i64v(d.get("timestamp")) * 1000;
+        out.ts_ms = secs_to_ms(i64v(d.get("timestamp")));
         let level = i64v(d.get("guard_level"));
-        out.guard_level = level as i32;
+        out.guard_level = i32::try_from(level).unwrap_or(0);
         let price = i64v(d.get("price"));
         if price > 0 {
             out.amount_value = price / 1000;
@@ -351,7 +362,7 @@ fn parse_official_message(json: &Value) -> Option<Message> {
         }
         out.kind = MsgKind::Like;
         out.avatar_url = https_url(&strv(d, "uface"));
-        out.ts_ms = i64v(d.get("timestamp")) * 1000;
+        out.ts_ms = secs_to_ms(i64v(d.get("timestamp")));
         let mut text = strv(d, "like_text");
         if text.is_empty() {
             text = "为主播点赞了".into();
@@ -366,7 +377,7 @@ fn parse_official_message(json: &Value) -> Option<Message> {
             return None;
         }
         out.kind = MsgKind::Entry;
-        out.ts_ms = i64v(d.get("timestamp")) * 1000;
+        out.ts_ms = secs_to_ms(i64v(d.get("timestamp")));
         out.parts.push(Fragment::text("进入了直播间"));
         return Some(out);
     }
@@ -375,17 +386,60 @@ fn parse_official_message(json: &Value) -> Option<Message> {
 
 fn parse_wss_url(url: &str) -> Result<(String, u16, String)> {
     let parsed = url::Url::parse(url).map_err(|e| anyhow!("bad wss link {url}: {e}"))?;
-    let host = parsed
+    let raw_host = parsed
         .host_str()
-        .ok_or_else(|| anyhow!("empty host in {url}"))?
-        .to_owned();
+        .ok_or_else(|| anyhow!("empty host in {url}"))?;
+    let host = if raw_host.contains(':') && !raw_host.starts_with('[') {
+        format!("[{raw_host}]")
+    } else {
+        raw_host.to_owned()
+    };
     let port = parsed.port().unwrap_or(443);
-    let path = if parsed.path().is_empty() {
+    let mut path = if parsed.path().is_empty() {
         "/".to_owned()
     } else {
         parsed.path().to_owned()
     };
+    if let Some(query) = parsed.query() {
+        path.push('?');
+        path.push_str(query);
+    }
     Ok((host, port, path))
+}
+
+type WsConn = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+>;
+
+async fn ws_send(ws: &mut WsConn, msg: WsMessage) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), ws.send(msg))
+        .await
+        .map_err(|_| anyhow!("websocket send timed out"))??;
+    Ok(())
+}
+
+async fn ws_close(ws: &mut WsConn) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
+}
+
+/// Extracts a `code` from a framed auth reply, supporting compressed and nested packets.
+fn auth_reply_code(bytes: &[u8]) -> Option<i64> {
+    let mut code = None;
+    for_each_json(bytes, |doc| {
+        if let Ok(v) = serde_json::from_str::<Value>(doc) {
+            if let Some(c) = v.get("code").and_then(Value::as_i64) {
+                code = Some(c);
+            }
+        }
+        true
+    });
+    if code.is_some() {
+        return code;
+    }
+    // Some auth replies may use an opcode outside the event range; fall back to a raw packet.
+    let (_, body) = next_packet(bytes)?;
+    let v: Value = serde_json::from_str(std::str::from_utf8(body).ok()?).ok()?;
+    v.get("code").and_then(Value::as_i64)
 }
 
 async fn official_ws_session(
@@ -423,43 +477,66 @@ async fn official_ws_session(
             .headers_mut()
             .insert("User-Agent", HeaderValue::from_str(&cfg.ua)?);
         let _ = tx.send(SourceEvent::Status("connecting".into()));
-        match tokio_tungstenite::connect_async(req).await {
-            Ok((mut ws, _)) => {
+        let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut connect = Box::pin(tokio_tungstenite::connect_async(req));
+        let connected = loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let rem = connect_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                last_err = "connect timed out".into();
+                break None;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                res = tokio::time::timeout(rem, &mut connect) => {
+                    break match res {
+                        Ok(inner) => Some(inner),
+                        Err(_) => {
+                            last_err = "connect timed out".into();
+                            None
+                        }
+                    };
+                }
+            }
+        };
+        match connected {
+            Some(Ok((mut ws, _))) => {
                 let auth = put_header(0, 7, session.auth_body.as_bytes(), 1);
-                ws.send(WsMessage::Binary(auth.into())).await?;
+                if let Err(e) = ws_send(&mut ws, WsMessage::Binary(auth.into())).await {
+                    last_err = e.to_string();
+                    continue;
+                }
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
                 let mut authed = false;
                 while !authed {
+                    if stop.load(Ordering::Relaxed) {
+                        ws_close(&mut ws).await;
+                        return Ok(());
+                    }
                     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if rem.is_zero() {
                         last_err = "auth timed out".into();
                         break;
                     }
-                    match tokio::time::timeout(rem, ws.next()).await {
+                    let next = tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+                        r = tokio::time::timeout(rem, ws.next()) => r,
+                    };
+                    match next {
                         Ok(Some(Ok(WsMessage::Binary(bytes)))) => {
-                            let mut reply = String::new();
-                            let mut rest = bytes.as_ref();
-                            while let Some((h, body)) = next_packet(rest) {
-                                let total = h.total_size;
-                                rest = &rest[total..];
-                                if let Ok(s) = std::str::from_utf8(body) {
-                                    reply = s.to_owned();
-                                    break;
-                                }
-                            }
-                            if !reply.is_empty() {
-                                let v: Value =
-                                    serde_json::from_str(&reply).unwrap_or(Value::Null);
-                                if v.get("code").and_then(Value::as_i64) == Some(0) {
+                            if let Some(code) = auth_reply_code(&bytes) {
+                                if code == 0 {
                                     authed = true;
                                 } else {
-                                    last_err = format!("auth rejected: {reply}");
+                                    last_err = format!("auth rejected (code {code})");
                                     break;
                                 }
                             }
                         }
                         Ok(Some(Ok(WsMessage::Ping(p)))) => {
-                            let _ = ws.send(WsMessage::Pong(p)).await;
+                            let _ = ws_send(&mut ws, WsMessage::Pong(p)).await;
                         }
                         Ok(Some(Ok(WsMessage::Close(_)))) => {
                             last_err = "closed during auth".into();
@@ -485,7 +562,8 @@ async fn official_ws_session(
                     break;
                 }
             }
-            Err(e) => last_err = e.to_string(),
+            Some(Err(e)) => last_err = e.to_string(),
+            None => {}
         }
     }
     let Some(mut ws) = chosen else {
@@ -501,28 +579,36 @@ async fn official_ws_session(
     let mut app_hb = tokio::time::interval(Duration::from_secs(20));
     ws_hb.tick().await;
     app_hb.tick().await;
+    let mut last_rx = tokio::time::Instant::now();
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
     loop {
         if stop.load(Ordering::Relaxed) {
-            let _ = ws.close(None).await;
+            ws_close(&mut ws).await;
             return Ok(());
         }
+        let idle = tokio::time::Instant::now().saturating_duration_since(last_rx);
+        if idle >= IDLE_TIMEOUT {
+            ws_close(&mut ws).await;
+            bail!("official websocket idle timeout (no data for 90s)");
+        }
+        let idle_left = IDLE_TIMEOUT.saturating_sub(idle);
         tokio::select! {
             _ = ws_hb.tick() => {
                 let pkt = put_header(0, 2, b"", 1);
-                ws.send(WsMessage::Binary(pkt.into())).await?;
+                ws_send(&mut ws, WsMessage::Binary(pkt.into())).await?;
             }
             _ = app_hb.tick() => {
                 let gid = session.game_id.clone();
-                let secret = cfg.access_key_secret.clone();
                 let ak = cfg.access_key_id.clone();
+                let sk = cfg.access_key_secret.clone();
                 let pid = cfg.project_id;
                 let ua = cfg.ua.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    let c = OfficialConfig::new(&ak, &secret, pid, "");
-                    let mut c = c;
+                    let mut c = OfficialConfig::new(&ak, &sk, pid, "");
                     c.ua = ua;
                     c.heartbeat(&gid)
-                }).await;
+                })
+                .await;
                 match res {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => return Err(anyhow!("official heartbeat failed: {e}")),
@@ -531,43 +617,30 @@ async fn official_ws_session(
             }
             _ = tokio::time::sleep(Duration::from_millis(500)) => {
                 if stop.load(Ordering::Relaxed) {
-                    let _ = ws.close(None).await;
+                    ws_close(&mut ws).await;
                     return Ok(());
                 }
             }
-            incoming = ws.next() => {
+            incoming = tokio::time::timeout(idle_left, ws.next()) => {
+                let incoming = match incoming {
+                    Err(_) => {
+                        ws_close(&mut ws).await;
+                        bail!("official websocket idle timeout (no data for 90s)");
+                    }
+                    Ok(v) => v,
+                };
+                last_rx = tokio::time::Instant::now();
                 match incoming {
                     Some(Ok(WsMessage::Binary(bytes))) => {
-                        let mut rest = bytes.as_ref();
-                        while let Some((h, body)) = next_packet(rest) {
-                            let total = h.total_size;
-                            rest = &rest[total..];
-                            if h.kind != 5 && h.kind != 8 { continue; }
-                            let expanded = if matches!(body.first(), Some(b'{') | Some(b'[')) {
-                                Some(body.to_vec())
-                            } else {
-                                decompress(h.proto, body)
-                            };
-                            let Some(expanded) = expanded else { continue };
-                            let mut inner = expanded.as_slice();
-                            // A batch may itself be framed packets.
-                            if matches!(inner.first(), Some(b'{') | Some(b'[')) {
-                                if let Ok(s) = std::str::from_utf8(inner) {
-                                    handle_official_doc(s, tx, stop);
-                                }
-                            } else {
-                                while let Some((ih, ib)) = next_packet(inner) {
-                                    let it = ih.total_size;
-                                    inner = &inner[it..];
-                                    if let Ok(s) = std::str::from_utf8(ib) {
-                                        handle_official_doc(s, tx, stop);
-                                    }
-                                }
-                            }
-                        }
+                        for_each_json(&bytes, |doc| {
+                            handle_official_doc(doc, tx, stop);
+                            true
+                        });
                     }
                     Some(Ok(WsMessage::Text(t))) => handle_official_doc(t.as_str(), tx, stop),
-                    Some(Ok(WsMessage::Ping(p))) => { ws.send(WsMessage::Pong(p)).await?; }
+                    Some(Ok(WsMessage::Ping(p))) => {
+                        ws_send(&mut ws, WsMessage::Pong(p)).await?;
+                    }
                     Some(Ok(WsMessage::Pong(_))) => {}
                     Some(Ok(WsMessage::Close(_))) => bail!("closed by peer"),
                     Some(Err(e)) => bail!("websocket error: {e}"),
@@ -602,6 +675,8 @@ pub async fn run_official(
     tx: UnboundedSender<SourceEvent>,
     stop: Arc<AtomicBool>,
     room_id: Arc<AtomicI64>,
+    expected_room: Option<i64>,
+    verbose: bool,
 ) {
     let cfg = OfficialConfig::new(
         &access_key_id,
@@ -615,21 +690,43 @@ pub async fn run_official(
             return;
         }
         let _ = tx.send(SourceEvent::Status("starting official session".into()));
-        let started = cfg.start();
+        let ak = access_key_id.clone();
+        let sk = access_key_secret.clone();
+        let pid = project_id;
+        let code = identity_code.clone();
+        let started = match tokio::task::spawn_blocking(move || {
+            let c = OfficialConfig::new(&ak, &sk, pid, &code);
+            c.start()
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => Err(anyhow!("official start task: {e}")),
+        };
         match started {
             Ok(session) => {
+                if verbose {
+                    if let Some(expected) = expected_room {
+                        if session.room_id > 0 && expected != session.room_id {
+                            eprintln!(
+                                "[source] warning: configured room {expected} differs from start room {}",
+                                session.room_id
+                            );
+                        }
+                    }
+                }
                 let gid = session.game_id.clone();
                 let result = official_ws_session(&cfg, &session, &tx, &stop, &room_id).await;
                 // Always close the game session on the platform.
-                let gid2 = gid.clone();
                 let ak = cfg.access_key_id.clone();
                 let sk = cfg.access_key_secret.clone();
                 let pid = cfg.project_id;
                 let ua = cfg.ua.clone();
+                let gid_end = gid.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     let mut c = OfficialConfig::new(&ak, &sk, pid, "");
                     c.ua = ua;
-                    c.end(&gid2);
+                    c.end(&gid_end);
                 })
                 .await;
                 if stop.load(Ordering::Relaxed) {
@@ -658,5 +755,79 @@ pub async fn run_official(
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         backoff = (backoff * 2).min(30);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn signature_matches_known_vector() {
+        assert_eq!(
+            signature(
+                "test-secret",
+                "test-ak",
+                "d41d8cd98f00b204e9800998ecf8427e",
+                "nonce-1",
+                "1700000000"
+            ),
+            "1f76b2a26f306bf85c3df66bc35b8f93a5a1f5fe55af220b5ad1360e752e507f"
+        );
+    }
+
+    #[test]
+    fn wss_url_brackets_ipv6_hosts() {
+        let (host, port, path) = parse_wss_url("wss://[::1]:443/sub?x=1").unwrap();
+        assert_eq!(host, "[::1]");
+        assert_eq!(port, 443);
+        assert_eq!(path, "/sub?x=1");
+        assert!(format!("wss://{host}:{port}{path}").into_client_request().is_ok());
+    }
+
+    #[test]
+    fn auth_reply_code_reads_plain_and_compressed_packets() {
+        let plain = put_header(0, 8, br#"{"code":0}"#, 1);
+        assert_eq!(auth_reply_code(&plain), Some(0));
+
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(br#"{"code":4001}"#).unwrap();
+        let compressed = enc.finish().unwrap();
+        let framed = put_header(2, 8, &compressed, 1);
+        assert_eq!(auth_reply_code(&framed), Some(4001));
+    }
+
+    #[test]
+    fn official_guard_level_and_timestamp_edges() {
+        let dm = json!({
+            "cmd": "LIVE_OPEN_PLATFORM_DM",
+            "data": {
+                "uname": "提督",
+                "msg": "hi",
+                "guard_level": 1,
+                "timestamp": u64::MAX
+            }
+        });
+        let msg = parse_official_message(&dm).unwrap();
+        assert_eq!(msg.user_type, UserType::Member);
+        assert_eq!(msg.ts_ms, i64::MAX);
+
+        let sc = json!({
+            "cmd": "LIVE_OPEN_PLATFORM_SUPER_CHAT",
+            "data": {
+                "uname": "u",
+                "message": "m",
+                "start_time": 1,
+                "end_time": i64::MAX,
+                "rmb": 30
+            }
+        });
+        let sc = parse_official_message(&sc).unwrap();
+        assert!(sc.duration_ms > 0);
+        assert_eq!(sc.ts_ms, 1000);
     }
 }

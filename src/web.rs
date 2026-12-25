@@ -69,6 +69,11 @@ fn mixin_key(img_key: &str, sub_key: &str) -> String {
         return String::new();
     }
     let bytes = raw.as_bytes();
+    // WBI keys are ASCII hex stems. Taking arbitrary bytes as chars would grow the string into
+    // multi-byte characters and could make `truncate(32)` split a codepoint.
+    if !bytes.iter().all(u8::is_ascii) {
+        return String::new();
+    }
     let mut out = String::with_capacity(32);
     for &idx in &MIXIN_KEY_ENC_TAB {
         if idx >= bytes.len() {
@@ -108,6 +113,7 @@ pub struct WebClient {
     buvid: Option<String>,
     mixin: Option<String>,
     cookie_header: Option<String>,
+    stop: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -118,7 +124,7 @@ pub struct DanmuEndpoint {
 }
 
 impl WebClient {
-    pub fn new(cookie: &str) -> Self {
+    pub fn new(cookie: &str, stop: Arc<AtomicBool>) -> Self {
         Self {
             cookie: cookie.to_owned(),
             ua: DEFAULT_UA.to_owned(),
@@ -126,22 +132,34 @@ impl WebClient {
             buvid: None,
             mixin: None,
             cookie_header: None,
+            stop,
         }
     }
 
-    fn get(&mut self, url: &str) -> Result<String> {
-        let cookie = self.cookie_header();
-        let mut resp = self
+    fn halted(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Low-level GET used both by normal API calls and by `fetch_buvid`. It never calls
+    /// `cookie_header`, so the buvid bootstrap cannot recurse into itself.
+    fn get_raw(&self, url: &str, cookie: Option<&str>) -> Result<String> {
+        if self.halted() {
+            bail!("web source stopped");
+        }
+        let mut req = self
             .agent
             .get(url)
             .header("User-Agent", &self.ua)
             .header("Referer", "https://live.bilibili.com/")
             .header("Origin", "https://live.bilibili.com")
             .header("Accept", "application/json, text/plain, */*")
-            .header("Accept-Language", "zh-CN,zh;q=0.9")
-            .header("Cookie", &cookie)
-            .call()
-            .map_err(|e| anyhow!("GET {url}: {e}"))?;
+            .header("Accept-Language", "zh-CN,zh;q=0.9");
+        if let Some(cookie) = cookie {
+            if !cookie.is_empty() {
+                req = req.header("Cookie", cookie);
+            }
+        }
+        let mut resp = req.call().map_err(|e| anyhow!("GET {url}: {e}"))?;
         let text = resp
             .body_mut()
             .with_config()
@@ -151,12 +169,18 @@ impl WebClient {
         Ok(text)
     }
 
+    fn get(&mut self, url: &str) -> Result<String> {
+        let cookie = self.cookie_header();
+        self.get_raw(url, Some(&cookie))
+    }
+
     fn fetch_buvid(&mut self) -> Result<String> {
         if let Some(v) = &self.buvid {
             return Ok(v.clone());
         }
         let url = format!("{MAIN_API_BASE}/x/frontend/finger/spi");
-        let body = self.get(&url)?;
+        // Public endpoint; no cookie is needed and none is sent.
+        let body = self.get_raw(&url, None)?;
         let root: Value = serde_json::from_str(&body)
             .map_err(|_| anyhow!("fetching buvid3: unexpected reply {body}"))?;
         let value = root
@@ -177,13 +201,18 @@ impl WebClient {
             return h.clone();
         }
         let mut c = String::new();
-        if !self.cookie.contains("buvid3=") {
+        let has_buvid = self.cookie.contains("buvid3=");
+        if !has_buvid {
             if let Ok(buvid) = self.fetch_buvid() {
                 c.push_str(&format!("buvid3={buvid}; b_nut={}; ", now_secs()));
             }
         }
         c.push_str(&self.cookie);
-        self.cookie_header = Some(c.clone());
+        // Only cache when the header actually contains a buvid3 (or the user supplied one), so a
+        // transient failure does not permanently pin a header without buvid3.
+        if has_buvid || c.contains("buvid3=") {
+            self.cookie_header = Some(c.clone());
+        }
         c
     }
 
@@ -193,7 +222,9 @@ impl WebClient {
             let mut v = 0i64;
             for ch in self.cookie[at + key.len()..].chars() {
                 if let Some(d) = ch.to_digit(10) {
-                    v = v * 10 + i64::from(d);
+                    v = v
+                        .saturating_mul(10)
+                        .saturating_add(i64::from(d));
                 } else {
                     break;
                 }
@@ -234,27 +265,66 @@ impl WebClient {
         Ok(mixin)
     }
 
-    pub fn resolve_room(&mut self, input: &str) -> Result<i64> {
-        let candidate = match first_digits(input) {
-            Some(v) => v,
-            None => {
-                let body = self.get(input)?;
-                let patterns = ["live.bilibili.com/", "\"roomid\":", "\"room_id\":"];
-                let mut found = None;
-                'outer: for pat in patterns {
-                    let mut at = 0usize;
-                    while let Some(pos) = body[at..].find(pat) {
-                        let start = at + pos + pat.len();
-                        let end = (start + 24).min(body.len());
-                        if let Some(v) = first_digits(&body[start..end]) {
-                            found = Some(v);
-                            break 'outer;
-                        }
-                        at = start;
-                    }
+    /// Extracts a room number from a fetched page without slicing at an arbitrary byte offset
+    /// (which can split a multi-byte UTF-8 character). The request deliberately carries no
+    /// cookie so a user-supplied URL cannot receive session credentials.
+    fn resolve_room_from_page(&self, url: &str) -> Result<i64> {
+        let body = self.get_raw(url, None)?;
+        let patterns = ["live.bilibili.com/", "\"roomid\":", "\"room_id\":"];
+        for pat in patterns {
+            let mut at = 0usize;
+            while let Some(pos) = body[at..].find(pat) {
+                let start = at + pos + pat.len();
+                let window: String = body[start..].chars().take(24).collect();
+                if let Some(v) = first_digits(&window).filter(|v| *v > 0) {
+                    return Ok(v);
                 }
-                found.ok_or_else(|| anyhow!("no room number found in \"{input}\""))?
+                at = start;
             }
+        }
+        bail!("no room number found in \"{url}\"")
+    }
+
+    pub fn resolve_room(&mut self, input: &str) -> Result<i64> {
+        let input = input.trim();
+        let is_url = input.starts_with("http://") || input.starts_with("https://");
+        let candidate = if let Ok(n) = input.parse::<i64>() {
+            if n <= 0 {
+                bail!("room id must be positive: \"{input}\"");
+            }
+            n
+        } else if is_url {
+            let parsed = url::Url::parse(input)
+                .map_err(|e| anyhow!("bad room URL \"{input}\": {e}"))?;
+            let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+            let is_bilibili = host == "bilibili.com"
+                || host.ends_with(".bilibili.com")
+                || host == "b23.tv"
+                || host.ends_with(".b23.tv")
+                || host == "bili2233.cn"
+                || host.ends_with(".bili2233.cn");
+            if !is_bilibili {
+                bail!("room URL must be a bilibili.com or b23.tv link: \"{input}\"");
+            }
+            if host == "bilibili.com" || host.ends_with(".bilibili.com") {
+                if let Some(v) = parsed.path_segments().and_then(|segments| {
+                    segments.into_iter().find_map(|seg| {
+                        seg.parse::<i64>().ok().filter(|n| *n > 0)
+                    })
+                }) {
+                    v
+                } else {
+                    // A bilibili URL without a numeric path segment (for example a short or
+                    // campaign link): follow it and scan the page.
+                    self.resolve_room_from_page(input)?
+                }
+            } else {
+                self.resolve_room_from_page(input)?
+            }
+        } else {
+            first_digits(input)
+                .filter(|v| *v > 0)
+                .ok_or_else(|| anyhow!("no room number found in \"{input}\""))?
         };
         let body = self.get(&format!(
             "{API_BASE}/room/v1/Room/room_init?id={candidate}"
@@ -273,13 +343,12 @@ impl WebClient {
         Ok(real)
     }
 
-    pub fn danmu_endpoint(&mut self, real_room_id: i64) -> Result<DanmuEndpoint> {
-        let wts = now_secs();
+    fn danmu_url(&self, real_room_id: i64, mixin: &str) -> Result<String> {
         let mut params: Vec<(&str, String)> = vec![
             ("id", real_room_id.to_string()),
             ("type", "0".into()),
             ("context_type", "0".into()),
-            ("wts", wts.to_string()),
+            ("wts", now_secs().to_string()),
         ];
         params.sort_by(|a, b| a.0.cmp(b.0));
         let mut query = String::new();
@@ -292,17 +361,32 @@ impl WebClient {
             query.push('=');
             query.push_str(&percent_encode(&stripped));
         }
-        let mixin = self.wbi_mixin()?;
         let w_rid = md5_hex(format!("{query}{mixin}").as_bytes());
-        let url = format!(
+        Ok(format!(
             "{API_BASE}/xlive/web-room/v1/index/getDanmuInfo?{query}&w_rid={w_rid}"
-        );
-        let body = self.get(&url)?;
-        let root: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-        let code = root.get("code").and_then(Value::as_i64).unwrap_or(0);
-        if code != 0 {
+        ))
+    }
+
+    pub fn danmu_endpoint(&mut self, real_room_id: i64) -> Result<DanmuEndpoint> {
+        // WBI keys rotate daily; a long-running process that reconnects after rotation must not
+        // keep signing with a stale mixin forever. On a rejected request, refresh once and retry.
+        let mut retried = false;
+        let root = loop {
+            let mixin = self.wbi_mixin()?;
+            let url = self.danmu_url(real_room_id, &mixin)?;
+            let body = self.get(&url)?;
+            let root: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let code = root.get("code").and_then(Value::as_i64).unwrap_or(-1);
+            if code == 0 {
+                break root;
+            }
+            if !retried {
+                retried = true;
+                self.mixin = None;
+                continue;
+            }
             bail!("getDanmuInfo failed (code {code}): {body}");
-        }
+        };
         let token = root
             .pointer("/data/token")
             .and_then(Value::as_str)
@@ -320,9 +404,11 @@ impl WebClient {
         let port = host_entry
             .get("wss_port")
             .and_then(Value::as_i64)
-            .unwrap_or(2245) as u16;
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p > 0)
+            .unwrap_or(2245);
         if host.is_empty() || token.is_empty() {
-            bail!("getDanmuInfo: {body}");
+            bail!("getDanmuInfo: unexpected reply");
         }
         Ok(DanmuEndpoint { host, port, token })
     }
@@ -341,10 +427,36 @@ pub(crate) fn put_header(proto: u16, kind: u32, body: &[u8], seq: u32) -> Vec<u8
 }
 
 fn auth_packet(room_id: i64, token: &str, uid: i64) -> Vec<u8> {
-    let body = format!(
-        "{{\"uid\":{uid},\"roomid\":{room_id},\"protover\":3,\"platform\":\"web\",\"type\":2,\"key\":\"{token}\"}}"
-    );
+    let body = serde_json::json!({
+        "uid": uid,
+        "roomid": room_id,
+        "protover": 3,
+        "platform": "web",
+        "type": 2,
+        "key": token,
+    })
+    .to_string();
     put_header(3, 7, body.as_bytes(), 1)
+}
+
+fn url_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    }
+}
+
+fn secs_to_ms(v: i64) -> i64 {
+    v.max(0).saturating_mul(1000)
+}
+
+fn u64_to_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn u64_secs_to_ms(v: u64) -> i64 {
+    u64_to_i64(v).saturating_mul(1000)
 }
 
 fn heartbeat_packet() -> Vec<u8> {
@@ -422,42 +534,97 @@ pub(crate) fn decompress(proto: u16, body: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn for_each_json(message: &[u8], mut f: impl FnMut(&str) -> bool) -> bool {
-    let Some((header, body)) = next_packet(message) else {
-        return false;
-    };
-    if header.kind != 5 && header.kind != 8 {
-        return false;
+const MAX_DECOMPRESSED_TOTAL: usize = 64 * 1024 * 1024;
+
+fn visit_packet_stream(
+    mut input: &[u8],
+    depth: usize,
+    budget: &mut usize,
+    f: &mut impl FnMut(&str) -> bool,
+) -> bool {
+    let mut handled = false;
+    while let Some((h, body)) = next_packet(input) {
+        let total = h.total_size;
+        input = &input[total..];
+        if h.kind != 5 && h.kind != 8 {
+            continue;
+        }
+        handled = true;
+        if !dispatch_packet_body(h.kind, h.proto, body, depth, budget, f) {
+            return false;
+        }
     }
-    let is_document = matches!(body.first(), Some(b'{') | Some(b'['));
-    if is_document {
+    handled
+}
+
+fn dispatch_packet_body(
+    kind: u32,
+    proto: u16,
+    body: &[u8],
+    depth: usize,
+    budget: &mut usize,
+    f: &mut impl FnMut(&str) -> bool,
+) -> bool {
+    if body.is_empty() {
+        return true;
+    }
+    let looks_json = matches!(body.first(), Some(b'{') | Some(b'['));
+    if proto == 0 {
+        return dispatch_content(body, depth, budget, f);
+    }
+    // The auth reply (kind 8) is documented as plain JSON even though its header says proto=3;
+    // operation batches (kind 5) with a compression proto are decompressed first even when
+    // their payload happens to start with `{` or `[`.
+    if kind == 8 && looks_json {
         if let Ok(s) = std::str::from_utf8(body) {
             return f(s);
         }
-        return false;
     }
-    let Some(expanded) = decompress(header.proto, body) else {
-        return false;
-    };
-    let mut rest = expanded.as_slice();
-    while let Some((h, inner)) = next_packet(rest) {
-        let total = h.total_size;
-        rest = &rest[total..];
-        if inner.is_empty() {
-            continue;
-        }
-        if let Ok(s) = std::str::from_utf8(inner) {
-            if !f(s) {
-                return true;
+    match decompress(proto, body) {
+        Some(expanded) => {
+            if expanded.len() > *budget {
+                return false;
             }
+            *budget -= expanded.len();
+            dispatch_content(&expanded, depth, budget, f)
+        }
+        None => {
+            if looks_json {
+                if let Ok(s) = std::str::from_utf8(body) {
+                    return f(s);
+                }
+            }
+            true
         }
     }
-    true
+}
+
+fn dispatch_content(
+    content: &[u8],
+    depth: usize,
+    budget: &mut usize,
+    f: &mut impl FnMut(&str) -> bool,
+) -> bool {
+    if matches!(content.first(), Some(b'{') | Some(b'[')) {
+        if let Ok(s) = std::str::from_utf8(content) {
+            return f(s);
+        }
+        return true;
+    }
+    if depth >= 8 {
+        return true;
+    }
+    visit_packet_stream(content, depth + 1, budget, f)
+}
+
+pub(crate) fn for_each_json(message: &[u8], mut f: impl FnMut(&str) -> bool) -> bool {
+    let mut budget = MAX_DECOMPRESSED_TOTAL;
+    visit_packet_stream(message, 0, &mut budget, &mut f)
 }
 
 fn i64v(v: &Value) -> i64 {
     v.as_i64()
-        .or_else(|| v.as_u64().map(|n| n as i64))
+        .or_else(|| v.as_u64().map(|n| i64::try_from(n).unwrap_or(i64::MAX)))
         .or_else(|| v.as_f64().map(|f| f as i64))
         .unwrap_or(0)
 }
@@ -550,7 +717,8 @@ pub fn parse_web_message(json: &Value) -> Option<Message> {
                 .pointer("/medal/guard_level")
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
-            if guard >= 3 || medal_guard >= 3 {
+            // 1 = 总督, 2 = 提督, 3 = 舰长; any non-zero guard level is a 大航海 member.
+            if guard > 0 || medal_guard > 0 {
                 out.user_type = UserType::Member;
             }
         }
@@ -580,7 +748,7 @@ pub fn parse_web_message(json: &Value) -> Option<Message> {
             }
             _ => return None,
         }
-        out.ts_ms = root.num(8) as i64;
+        out.ts_ms = u64_to_i64(root.num(8));
         return Some(out);
     }
 
@@ -599,7 +767,7 @@ pub fn parse_web_message(json: &Value) -> Option<Message> {
         }
         out.kind = MsgKind::Gift;
         out.avatar_url = https_url(root.str(3));
-        out.ts_ms = gift.num(10) as i64 * 1000;
+        out.ts_ms = u64_secs_to_ms(gift.num(10));
         let mut verb = gift.str(18).to_owned();
         if verb.is_empty() {
             verb = "送出".into();
@@ -608,7 +776,7 @@ pub fn parse_web_message(json: &Value) -> Option<Message> {
         let icon_pb = gift.sub(35);
         out.parts
             .push(Fragment::emote(gift_name.clone(), https_url(icon_pb.str(1)), 0));
-        let count = gift.num(3) as i64;
+        let count = i64::try_from(gift.num(3)).unwrap_or(i64::MAX);
         out = out.with_count(if count > 0 { count } else { 1 });
         out.merge_key = format!("gift/{}/{}", gift.num(1), gift_name);
         return Some(out);
@@ -647,10 +815,10 @@ pub fn parse_web_message(json: &Value) -> Option<Message> {
         let user = d.get("user_info").unwrap_or(&Value::Null);
         out.user = strv(user, "uname").to_owned();
         out.avatar_url = https_url(strv(user, "face"));
-        out.ts_ms = i64v(d.get("start_time").unwrap_or(&Value::Null)) * 1000;
+        out.ts_ms = secs_to_ms(i64v(d.get("start_time").unwrap_or(&Value::Null)));
         let seconds = i64v(d.get("time").unwrap_or(&Value::Null));
         if seconds > 0 {
-            out.duration_ms = seconds * 1000;
+            out.duration_ms = seconds.saturating_mul(1000);
         }
         let price = i64v(d.get("price").unwrap_or(&Value::Null));
         if price > 0 {
@@ -663,7 +831,7 @@ pub fn parse_web_message(json: &Value) -> Option<Message> {
             .pointer("/medal_info/guard_level")
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        if guard >= 3 || medal_guard >= 3 {
+        if guard > 0 || medal_guard > 0 {
             out.user_type = UserType::Member;
         }
         return Some(out);
@@ -673,10 +841,10 @@ pub fn parse_web_message(json: &Value) -> Option<Message> {
         let d = json.get("data").unwrap_or(&Value::Null);
         out.kind = MsgKind::Membership;
         out.user = strv(d, "username").to_owned();
-        out.ts_ms = i64v(d.get("start_time").unwrap_or(&Value::Null)) * 1000;
+        out.ts_ms = secs_to_ms(i64v(d.get("start_time").unwrap_or(&Value::Null)));
         let gold = i64v(d.get("price").unwrap_or(&Value::Null));
         let level = i64v(d.get("guard_level").unwrap_or(&Value::Null));
-        out.guard_level = level as i32;
+        out.guard_level = i32::try_from(level).unwrap_or(0);
         if gold > 0 {
             out.amount_value = gold / 1000;
         }
@@ -696,7 +864,7 @@ pub fn parse_web_message(json: &Value) -> Option<Message> {
         } else {
             out.amount = label.to_owned();
         }
-        if level >= 3 {
+        if level > 0 {
             out.user_type = UserType::Member;
         }
         return Some(out);
@@ -724,44 +892,125 @@ fn parse_doc(doc: &str, tx: &UnboundedSender<SourceEvent>, stats: &mut RoomStats
     }
 }
 
+type WsConn = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+>;
+
+async fn ws_send(ws: &mut WsConn, msg: WsMessage) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), ws.send(msg))
+        .await
+        .map_err(|_| anyhow!("websocket send timed out"))??;
+    Ok(())
+}
+
+async fn ws_close(ws: &mut WsConn) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
+}
+
 async fn web_session(
-    client: &mut WebClient,
+    client: &Arc<std::sync::Mutex<WebClient>>,
     room_input: &str,
     tx: &UnboundedSender<SourceEvent>,
     stop: &Arc<AtomicBool>,
     room_id: &Arc<AtomicI64>,
 ) -> Result<()> {
     let _ = tx.send(SourceEvent::Status("resolving room".into()));
-    let real_room = client.resolve_room(room_input)?;
+    let blocking_client = Arc::clone(client);
+    let room = room_input.to_owned();
+    let real_room = tokio::task::spawn_blocking(move || {
+        let mut c = blocking_client
+            .lock()
+            .map_err(|_| anyhow!("web client lock poisoned"))?;
+        c.resolve_room(&room)
+    })
+    .await
+    .map_err(|e| anyhow!("resolving room task: {e}"))??;
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     room_id.store(real_room, Ordering::Relaxed);
     let _ = tx.send(SourceEvent::Status("fetching endpoint".into()));
-    let ep = client.danmu_endpoint(real_room)?;
+    let blocking_client = Arc::clone(client);
+    let ep = tokio::task::spawn_blocking(move || {
+        let mut c = blocking_client
+            .lock()
+            .map_err(|_| anyhow!("web client lock poisoned"))?;
+        c.danmu_endpoint(real_room)
+    })
+    .await
+    .map_err(|e| anyhow!("fetching endpoint task: {e}"))??;
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
 
-    let mut req = format!("wss://{}:{}/sub", ep.host, ep.port).into_client_request()?;
+    let (ua, uid) = {
+        let c = client
+            .lock()
+            .map_err(|_| anyhow!("web client lock poisoned"))?;
+        (c.ua.clone(), c.account_mid())
+    };
+    let mut req = format!("wss://{}:{}/sub", url_host(&ep.host), ep.port).into_client_request()?;
     req.headers_mut()
-        .insert("User-Agent", HeaderValue::from_str(&client.ua)?);
+        .insert("User-Agent", HeaderValue::from_str(&ua)?);
     req.headers_mut()
         .insert("Origin", HeaderValue::from_static("https://live.bilibili.com"));
-    let cookie = client.cookie_header();
+    let blocking_client = Arc::clone(client);
+    let cookie = tokio::task::spawn_blocking(move || {
+        let mut c = blocking_client
+            .lock()
+            .map_err(|_| anyhow!("web client lock poisoned"))?;
+        Ok::<String, anyhow::Error>(c.cookie_header())
+    })
+    .await
+    .map_err(|e| anyhow!("cookie header task: {e}"))??;
     if !cookie.is_empty() {
         req.headers_mut()
             .insert("Cookie", HeaderValue::from_str(&cookie)?);
     }
     let _ = tx.send(SourceEvent::Status("connecting".into()));
-    let (mut ws, _) = tokio_tungstenite::connect_async(req).await?;
+    let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut connect = Box::pin(tokio_tungstenite::connect_async(req));
+    let (mut ws, _) = loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let rem = connect_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            bail!("websocket connect timed out");
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            res = tokio::time::timeout(rem, &mut connect) => {
+                match res {
+                    Ok(inner) => break inner?,
+                    Err(_) => bail!("websocket connect timed out"),
+                }
+            }
+        }
+    };
     let _ = tx.send(SourceEvent::Status("authenticating".into()));
-    let uid = client.account_mid();
-    ws.send(WsMessage::Binary(auth_packet(real_room, &ep.token, uid).into()))
-        .await?;
+    ws_send(
+        &mut ws,
+        WsMessage::Binary(auth_packet(real_room, &ep.token, uid).into()),
+    )
+    .await?;
 
     let auth_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut authed = false;
     while !authed {
+        if stop.load(Ordering::Relaxed) {
+            ws_close(&mut ws).await;
+            return Ok(());
+        }
         let remaining = auth_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             bail!("no auth reply within 30s");
         }
-        let msg = match tokio::time::timeout(remaining, ws.next()).await {
+        let next = tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+            r = tokio::time::timeout(remaining, ws.next()) => r,
+        };
+        let msg = match next {
             Ok(Some(Ok(m))) => m,
             Ok(Some(Err(e))) => bail!("connection lost during auth: {e}"),
             Ok(None) => bail!("connection closed during auth"),
@@ -790,7 +1039,7 @@ async fn web_session(
                     bail!("auth rejected: {}", t.as_str());
                 }
             }
-            WsMessage::Ping(p) => ws.send(WsMessage::Pong(p)).await?,
+            WsMessage::Ping(p) => ws_send(&mut ws, WsMessage::Pong(p)).await?,
             WsMessage::Close(_) => bail!("closed during auth"),
             _ => {}
         }
@@ -803,23 +1052,39 @@ async fn web_session(
     let mut stats = RoomStats::default();
     let mut hb = tokio::time::interval(Duration::from_secs(30));
     hb.tick().await;
+    let mut last_rx = tokio::time::Instant::now();
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
     loop {
         if stop.load(Ordering::Relaxed) {
-            let _ = ws.close(None).await;
+            ws_close(&mut ws).await;
             return Ok(());
         }
+        let idle = tokio::time::Instant::now().saturating_duration_since(last_rx);
+        if idle >= IDLE_TIMEOUT {
+            ws_close(&mut ws).await;
+            bail!("websocket idle timeout (no data for 90s)");
+        }
+        let idle_left = IDLE_TIMEOUT.saturating_sub(idle);
         let mut stats_dirty = false;
         tokio::select! {
             _ = hb.tick() => {
-                ws.send(WsMessage::Binary(heartbeat_packet().into())).await?;
+                ws_send(&mut ws, WsMessage::Binary(heartbeat_packet().into())).await?;
             }
             _ = tokio::time::sleep(Duration::from_millis(500)) => {
                 if stop.load(Ordering::Relaxed) {
-                    let _ = ws.close(None).await;
+                    ws_close(&mut ws).await;
                     return Ok(());
                 }
             }
-            incoming = ws.next() => {
+            incoming = tokio::time::timeout(idle_left, ws.next()) => {
+                let incoming = match incoming {
+                    Err(_) => {
+                        ws_close(&mut ws).await;
+                        bail!("websocket idle timeout (no data for 90s)");
+                    }
+                    Ok(v) => v,
+                };
+                last_rx = tokio::time::Instant::now();
                 match incoming {
                     Some(Ok(WsMessage::Binary(bytes))) => {
                         for_each_json(&bytes, |doc| {
@@ -837,7 +1102,7 @@ async fn web_session(
                         }
                     }
                     Some(Ok(WsMessage::Ping(p))) => {
-                        ws.send(WsMessage::Pong(p)).await?;
+                        ws_send(&mut ws, WsMessage::Pong(p)).await?;
                     }
                     Some(Ok(WsMessage::Pong(_))) => {}
                     Some(Ok(WsMessage::Close(_))) => bail!("closed by peer"),
@@ -857,13 +1122,13 @@ pub async fn run_web(
     stop: Arc<AtomicBool>,
     room_id: Arc<AtomicI64>,
 ) {
-    let mut client = WebClient::new(&cookie);
+    let client = Arc::new(std::sync::Mutex::new(WebClient::new(&cookie, stop.clone())));
     let mut backoff = 1u64;
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        let result = web_session(&mut client, &room_input, &tx, &stop, &room_id).await;
+        let result = web_session(&client, &room_input, &tx, &stop, &room_id).await;
         if stop.load(Ordering::Relaxed) {
             return;
         }
@@ -883,5 +1148,95 @@ pub async fn run_web(
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         backoff = (backoff * 2).min(30);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn wbi_mixin_vector_and_ascii_guard() {
+        assert_eq!(
+            mixin_key(
+                "7cd084941338484aae1ad9425b84077c",
+                "4932caff0ff746eab6f01bf08b70ac45"
+            ),
+            "ea1db124af3c7062474693fa704f4ff8"
+        );
+        let non_ascii = "é".repeat(32);
+        assert!(mixin_key(&non_ascii, &"a".repeat(32)).is_empty());
+    }
+
+    #[test]
+    fn for_each_json_reads_plain_frames() {
+        let frame = put_header(0, 5, br#"{"cmd":"X"}"#, 1);
+        let mut seen = Vec::new();
+        assert!(for_each_json(&frame, |doc| {
+            seen.push(doc.to_owned());
+            true
+        }));
+        assert_eq!(seen, vec![r#"{"cmd":"X"}"#]);
+    }
+
+    #[test]
+    fn for_each_json_decompresses_and_recurses_nested_packets() {
+        use std::io::Write;
+
+        let json = br#"{"cmd":"NESTED"}"#;
+        let inner = put_header(0, 5, json, 1);
+        let mut writer = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+        writer.write_all(&inner).unwrap();
+        let compressed = writer.into_inner();
+        let outer = put_header(3, 5, &compressed, 1);
+        let mut seen = Vec::new();
+        assert!(for_each_json(&outer, |doc| {
+            seen.push(doc.to_owned());
+            true
+        }));
+        assert_eq!(seen, vec![r#"{"cmd":"NESTED"}"#]);
+
+        // A plain outer packet whose inner frame is zlib-compressed.
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zlib.write_all(json).unwrap();
+        let zlib = zlib.finish().unwrap();
+        let inner = put_header(2, 5, &zlib, 1);
+        let outer = put_header(0, 5, &inner, 1);
+        let mut seen = Vec::new();
+        assert!(for_each_json(&outer, |doc| {
+            seen.push(doc.to_owned());
+            true
+        }));
+        assert_eq!(seen, vec![r#"{"cmd":"NESTED"}"#]);
+    }
+
+    #[test]
+    fn danmu_and_guard_buy_mark_all_guard_levels_as_members() {
+        let info = json!([
+            [
+                0, 1, 25, 16777215, 1234, 0, 0, "", 0, 0, 0, 0, 0, 0, 0, {
+                    "user": {
+                        "base": {"name": "n", "face": "http://x/f.jpg", "name_color": 0},
+                        "guard": {"guard_level": 1},
+                        "medal": {"guard_level": 0}
+                    },
+                    "extra": ""
+                }
+            ],
+            "hi",
+            [0, "fallback"]
+        ]);
+        let msg = parse_web_message(&json!({"cmd": "DANMU_MSG", "info": info})).unwrap();
+        assert_eq!(msg.user_type, UserType::Member);
+
+        let guard = parse_web_message(&json!({
+            "cmd": "GUARD_BUY",
+            "data": {"username": "n", "guard_level": 2, "price": 198000, "start_time": 1700000000}
+        }))
+        .unwrap();
+        assert_eq!(guard.user_type, UserType::Member);
+        assert_eq!(guard.amount_value, 198);
+        assert_eq!(guard.ts_ms, 1_700_000_000_000);
     }
 }

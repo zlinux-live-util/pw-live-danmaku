@@ -6,7 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -65,7 +66,6 @@ impl Default for OverlayTokens {
 }
 
 struct Pinned {
-    key: String,
     msg: Message,
     shown_ms: i64,
 }
@@ -75,6 +75,7 @@ pub struct OverlayRenderer {
     height: i32,
     ctx: Context,
     target: Offscreen,
+    fonts: FontSet,
     app: OverlayApp,
 }
 
@@ -104,9 +105,10 @@ impl OverlayRenderer {
             width: width as f32,
             height: height as f32,
             tok: tokens,
-            messages: Vec::new(),
+            messages: Arc::new(Vec::new()),
             images: ImageCache::new(),
             pinned: Vec::new(),
+            pinned_seen: HashSet::new(),
             now: 0,
         };
         Ok(Self {
@@ -114,6 +116,7 @@ impl OverlayRenderer {
             height,
             ctx,
             target,
+            fonts,
             app,
         })
     }
@@ -124,16 +127,28 @@ impl OverlayRenderer {
         dst_stride: i32,
         w: i32,
         h: i32,
-        messages: Vec<Message>,
+        messages: Arc<Vec<Message>>,
     ) {
-        if dst.is_null() || w <= 0 || h <= 0 {
+        if dst.is_null() || dst_stride < 0 || w <= 0 || h <= 0 {
             return;
+        }
+        // PipeWire hands us the negotiated size, which may differ from the configured size.
+        // Re-layout at that size instead of clipping the top-left of a larger canvas (which
+        // would cut off the newest, bottom-aligned rows).
+        if w != self.width || h != self.height {
+            if let Ok(target) = Offscreen::with_fonts(w as f32, h as f32, 1.0, &self.fonts) {
+                self.target = target.transparent(true);
+                self.width = w;
+                self.height = h;
+                self.app.width = w as f32;
+                self.app.height = h as f32;
+            }
         }
         let now = now_ms();
         self.app.now = now;
         self.app.images.poll();
-        self.app.request_images(&messages);
-        self.app.ingest_pinned(&messages, now);
+        self.app.request_images(messages.as_slice());
+        self.app.ingest_pinned(messages.as_slice(), now);
         self.app.messages = messages;
         self.app.pinned.retain(|p| {
             let dwell = if p.msg.duration_ms > 0 {
@@ -141,7 +156,7 @@ impl OverlayRenderer {
             } else {
                 dwell_for(p.msg.amount_value)
             };
-            now - p.shown_ms < dwell + FADE_MS
+            now - p.shown_ms < dwell.saturating_add(FADE_MS)
         });
 
         let Self {
@@ -150,6 +165,7 @@ impl OverlayRenderer {
             ctx,
             target,
             app,
+            ..
         } = self;
         let _ = ctx.frame(target, app);
 
@@ -159,12 +175,17 @@ impl OverlayRenderer {
         if copy_w <= 0 || copy_h <= 0 {
             return;
         }
-        let dst_stride = dst_stride.max(copy_w * 4);
+        let row_bytes = copy_w * 4;
+        if dst_stride < row_bytes {
+            return;
+        }
         let src_stride = snapshot.width as usize;
         let copy_w = copy_w as usize;
         for y in 0..copy_h as usize {
             let start = y * src_stride;
-            let row = &snapshot.pixels[start..start + copy_w];
+            let Some(row) = snapshot.pixels.get(start..start + copy_w) else {
+                return;
+            };
             let bytes =
                 unsafe { std::slice::from_raw_parts(row.as_ptr().cast::<u8>(), copy_w * 4) };
             unsafe {
@@ -189,39 +210,73 @@ struct OverlayApp {
     width: f32,
     height: f32,
     tok: OverlayTokens,
-    messages: Vec<Message>,
+    messages: Arc<Vec<Message>>,
     images: ImageCache,
     pinned: Vec<Pinned>,
+    pinned_seen: HashSet<u64>,
     now: i64,
+}
+
+fn pin_key(m: &Message) -> u64 {
+    if m.seq != 0 {
+        return m.seq;
+    }
+    // Synthetic messages (tests/--demo before SharedState) have no sequence number. Hash the
+    // identifying content so equal rows still deduplicate deterministically.
+    let mut h: u64 = 1469598103934665603;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(1099511628211);
+        }
+    };
+    feed(&m.ts_ms.to_le_bytes());
+    feed(m.user.as_bytes());
+    feed(m.plain_text().as_bytes());
+    h
 }
 
 impl OverlayApp {
     fn request_images(&mut self, messages: &[Message]) {
-        for m in messages.iter().rev().take(120) {
-            if !m.avatar_url.is_empty() {
+        // Only avatars that `draw_plain_row` will actually look up are fetched; emote/gift-icon
+        // fragments are text tokens and card rows (Paid/Membership) never draw an avatar. Keep
+        // the cache bounded to the active snapshot instead of growing for the process lifetime.
+        let needed: HashSet<&str> = messages
+            .iter()
+            .filter(|m| m.kind != MsgKind::Paid && has_avatar_box(m.kind) && !m.avatar_url.is_empty())
+            .map(|m| m.avatar_url.as_str())
+            .collect();
+        self.images.retain_urls(&needed);
+        for m in messages.iter().rev() {
+            if m.kind != MsgKind::Paid
+                && has_avatar_box(m.kind)
+                && !m.avatar_url.is_empty()
+            {
                 self.images.request(&m.avatar_url);
-            }
-            for f in &m.parts {
-                if f.kind == FragmentKind::Emote && !f.url.is_empty() {
-                    self.images.request(&f.url);
-                }
             }
         }
     }
 
     fn ingest_pinned(&mut self, messages: &[Message], now: i64) {
+        // Remember which paid rows have already been pinned. The set is pruned to paid rows
+        // still present in the window, so it stays bounded while still preventing an expired
+        // card from being re-ingested every frame while its row remains in the scrollback.
+        self.pinned_seen.retain(|key| {
+            messages
+                .iter()
+                .any(|m| m.kind == MsgKind::Paid && pin_key(m) == *key)
+        });
         for m in messages {
             if m.kind != MsgKind::Paid {
                 continue;
             }
-            let key = format!("{}|{}|{}", m.ts_ms, m.user, m.plain_text());
-            if self.pinned.iter().any(|p| p.key == key) {
+            let key = pin_key(m);
+            if !self.pinned_seen.insert(key) {
                 continue;
             }
             self.pinned.insert(
                 0,
                 Pinned {
-                    key,
                     msg: m.clone(),
                     shown_ms: now,
                 },
@@ -240,7 +295,7 @@ impl App for OverlayApp {
         let tok = &self.tok;
         let images = &self.images;
         let pinned = &self.pinned;
-        let messages = &self.messages;
+        let messages = self.messages.as_slice();
         let now = self.now;
         let body = (tok.font_body as f32).max(1.0);
 
@@ -535,20 +590,33 @@ fn now_ms() -> i64 {
 }
 
 struct ImageCache {
-    tx: Sender<String>,
+    tx: SyncSender<String>,
     rx: Receiver<(String, Result<DynamicImage, String>)>,
     requested: HashSet<String>,
     failed: HashSet<String>,
     bitmaps: HashMap<String, Bitmap>,
+    active: Arc<std::sync::Mutex<HashSet<String>>>,
 }
+
+const IMAGE_QUEUE: usize = 64;
 
 impl ImageCache {
     fn new() -> Self {
-        let (tx, req_rx) = mpsc::channel::<String>();
+        let (tx, req_rx) = mpsc::sync_channel::<String>(IMAGE_QUEUE);
         let (res_tx, rx) = mpsc::channel::<(String, Result<DynamicImage, String>)>();
+        let active: Arc<std::sync::Mutex<HashSet<String>>> =
+            Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let worker_active = Arc::clone(&active);
         thread::spawn(move || {
             let agent = agent(Duration::from_secs(6));
             while let Ok(url) = req_rx.recv() {
+                let still_wanted = worker_active
+                    .lock()
+                    .map(|set| set.contains(&url))
+                    .unwrap_or(false);
+                if !still_wanted {
+                    continue;
+                }
                 let result = fetch_image(&agent, &url);
                 if res_tx.send((url, result)).is_err() {
                     break;
@@ -561,6 +629,16 @@ impl ImageCache {
             requested: HashSet::new(),
             failed: HashSet::new(),
             bitmaps: HashMap::new(),
+            active,
+        }
+    }
+
+    fn retain_urls(&mut self, needed: &HashSet<&str>) {
+        self.requested.retain(|u| needed.contains(u.as_str()));
+        self.failed.retain(|u| needed.contains(u.as_str()));
+        self.bitmaps.retain(|u, _| needed.contains(u.as_str()));
+        if let Ok(mut active) = self.active.lock() {
+            active.retain(|u| needed.contains(u.as_str()));
         }
     }
 
@@ -569,11 +647,24 @@ impl ImageCache {
             return;
         }
         self.requested.insert(url.to_owned());
-        let _ = self.tx.send(url.to_owned());
+        if let Ok(mut active) = self.active.lock() {
+            active.insert(url.to_owned());
+        }
+        if let Err(TrySendError::Full(_)) = self.tx.try_send(url.to_owned()) {
+            // Queue is full of stale requests; drop this one and let a later frame retry
+            // once the window moves on.
+            self.requested.remove(url);
+            if let Ok(mut active) = self.active.lock() {
+                active.remove(url);
+            }
+        }
     }
 
     fn poll(&mut self) {
         while let Ok((url, res)) = self.rx.try_recv() {
+            if !self.requested.contains(&url) {
+                continue;
+            }
             match res.ok().and_then(dynamic_to_bitmap) {
                 Some(bitmap) => {
                     self.bitmaps.insert(url, bitmap);
@@ -625,6 +716,19 @@ fn dynamic_to_bitmap(img: DynamicImage) -> Option<Bitmap> {
 pub struct OverlayContext {
     pub shared: Shared,
     pub renderer: OverlayRenderer,
+    cached_revision: u64,
+    cached_messages: Arc<Vec<Message>>,
+}
+
+impl OverlayContext {
+    pub fn new(shared: Shared, renderer: OverlayRenderer) -> Self {
+        Self {
+            shared,
+            renderer,
+            cached_revision: 0,
+            cached_messages: Arc::new(Vec::new()),
+        }
+    }
 }
 
 pub unsafe extern "C" fn frame_callback(
@@ -638,13 +742,20 @@ pub unsafe extern "C" fn frame_callback(
         return;
     }
     let ctx = unsafe { &mut *(user as *mut OverlayContext) };
-    let mut messages: Vec<Message> = {
+    // Clone the message window only when SharedState actually changed; most frames reuse the
+    // previous Arc instead of deep-cloning up to 160 Messages on the PipeWire thread.
+    let messages = {
         let Ok(state) = ctx.shared.lock() else {
             return;
         };
-        state.messages.iter().rev().take(160).cloned().collect()
+        if state.revision != ctx.cached_revision {
+            let mut snapshot: Vec<Message> = state.messages.iter().rev().take(160).cloned().collect();
+            snapshot.reverse();
+            ctx.cached_messages = Arc::new(snapshot);
+            ctx.cached_revision = state.revision;
+        }
+        Arc::clone(&ctx.cached_messages)
     };
-    messages.reverse();
     ctx.renderer.render_to(dst, stride, width, height, messages);
 }
 
@@ -708,8 +819,58 @@ mod bench {
             W * 4,
             W,
             H,
-            crate::demo::demo_messages(),
+            Arc::new(crate::demo::demo_messages()),
         );
+        let row = |y: usize| &buf[y * (W as usize) * 4..(y + 1) * (W as usize) * 4];
+        for y in (H as usize - 2)..(H as usize) {
+            assert!(
+                row(y).chunks_exact(4).all(|p| p[3] == 0),
+                "bottom padding row {y} has content"
+            );
+        }
+        let content_near_bottom = ((H as usize - 12)..(H as usize - 2))
+            .filter(|&y| row(y).chunks_exact(4).any(|p| p[3] > 0))
+            .count();
+        assert!(content_near_bottom > 0, "chat should be anchored at the bottom");
+    }
+
+    #[test]
+    fn expired_pinned_card_is_not_reingested() {
+        const W: i32 = 480;
+        const H: i32 = 350;
+        let mut renderer = OverlayRenderer::new(W, H, OverlayTokens::default()).expect("renderer");
+        let mut buf = vec![0u8; (W as usize) * (H as usize) * 4];
+        let mut m = Message::default();
+        m.kind = MsgKind::Paid;
+        m.seq = 42;
+        m.user = "p".into();
+        m.amount = "CN¥30".into();
+        let msgs = Arc::new(vec![m]);
+        renderer.render_to(buf.as_mut_ptr(), W * 4, W, H, Arc::clone(&msgs));
+        assert_eq!(renderer.app.pinned.len(), 1);
+        renderer.app.pinned[0].shown_ms -= 120_000;
+        renderer.render_to(buf.as_mut_ptr(), W * 4, W, H, Arc::clone(&msgs));
+        assert!(renderer.app.pinned.is_empty());
+        renderer.render_to(buf.as_mut_ptr(), W * 4, W, H, Arc::clone(&msgs));
+        assert!(renderer.app.pinned.is_empty());
+    }
+
+    #[test]
+    fn negotiated_size_relayouts_instead_of_clipping() {
+        const W: i32 = 480;
+        const CFG_H: i32 = 350;
+        const H: i32 = 200;
+        let mut renderer =
+            OverlayRenderer::new(W, CFG_H, OverlayTokens::default()).expect("renderer");
+        let mut buf = vec![0u8; (W as usize) * (H as usize) * 4];
+        renderer.render_to(
+            buf.as_mut_ptr(),
+            W * 4,
+            W,
+            H,
+            Arc::new(crate::demo::demo_messages()),
+        );
+        assert_eq!((renderer.width, renderer.height), (W, H));
         let row = |y: usize| &buf[y * (W as usize) * 4..(y + 1) * (W as usize) * 4];
         for y in (H as usize - 2)..(H as usize) {
             assert!(
@@ -739,9 +900,9 @@ mod bench {
 
         let mut times = Vec::with_capacity(ITERS);
         for i in 0..WARMUP + ITERS {
-            let batch = messages.clone();
+            let batch = Arc::new(messages.clone());
             let t = Instant::now();
-            renderer.render_to(buf.as_mut_ptr(), stride, WIDTH, HEIGHT, batch);
+            renderer.render_to(buf.as_mut_ptr(), stride, WIDTH, HEIGHT, Arc::clone(&batch));
             let elapsed = t.elapsed();
             if i >= WARMUP {
                 times.push(elapsed);
@@ -759,7 +920,7 @@ mod bench {
             )));
             messages.remove(0);
             messages.push(m);
-            let batch = messages.clone();
+            let batch = Arc::new(messages.clone());
             let t = Instant::now();
             renderer.render_to(buf.as_mut_ptr(), stride, WIDTH, HEIGHT, batch);
             let elapsed = t.elapsed();

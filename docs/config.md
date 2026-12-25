@@ -73,7 +73,8 @@ tui #true                         // 默认运行模式：两个开关都不写�
 - `font-file` 可写多个节点，值按出现顺序累积。
 - 节点不支持 KDL 属性（`key=value`）和未知子节点；`official` 是唯一带子节点的块。
 - `official.project-id` 必须是正整数；它超过 32 位，不要用 `int` 去理解它。
-- `size` 接受 `"480x1080"` 形式，单个数表示正方形；最小值 64，与命令行一致。
+- `size` 接受 `"480x1080"` 形式，单个数表示正方形；范围 64–4096（超出会被钳制），与命令行一致。
+- `fps` 范围 1–1000（超出会被钳制）；`font-size` / `card-font-size` 范围 8–200；`history` 范围 0–20000。
 
 ## 节点与对应项
 
@@ -91,18 +92,18 @@ tui #true                         // 默认运行模式：两个开关都不写�
 | `font-size` | `--font-size` | `FONT_SIZE` | 聊天字号，8–200 |
 | `card-font-size` | `--card-font-size` | `CARD_FONT_SIZE` | 卡片字号，8–200 |
 | `font-file` | `--font-file` | `FONT_FILE` | 可重复；环境变量用 `:` 分隔多个路径 |
-| `entry-merge` | `--entry-merge` | `ENTRY_MERGE` | 入场合并窗口（毫秒，0 关闭） |
-| `gift-merge` | `--gift-merge` | `GIFT_MERGE` | 礼物合并窗口（毫秒，0 关闭） |
+| `entry-merge` | `--entry-merge` | `ENTRY_MERGE` | 入场合并窗口（毫秒，0–3600000，0 关闭） |
+| `gift-merge` | `--gift-merge` | `GIFT_MERGE` | 礼物合并窗口（毫秒，0–3600000，0 关闭） |
 | `node` | `--node` | `NODE` | PipeWire 节点名 |
 | `desc` | `--desc` | `DESC` | OBS 下拉框显示的节点描述 |
-| `size` | `--size` | `SIZE` | `WxH` |
-| `fps` | `--fps` | `FPS` | 帧率上限 |
+| `size` | `--size` | `SIZE` | `WxH`（每边 64–4096） |
+| `fps` | `--fps` | `FPS` | 帧率上限（1–1000） |
 | `dump` | `--dump` | `DUMP` | 输出一张 PNG 后退出 |
 | `count` | `--count` | `COUNT` | 画够 N 行退出 |
 | `seconds` | `--seconds` | `SECONDS` | 跑 N 秒退出 |
 | `history` | `--history` | `HISTORY` | 历史窗口行数，0 关闭 |
 | `history-file` | `--history-file` | `HISTORY_FILE` | 历史文件路径 |
-| `history-label` | `--history-label` | `HISTORY_LABEL` | 分割线文字；空字符串合法 |
+| `history-label` | `--history-label` | `HISTORY_LABEL` | 旧版分割线文字；当前仅解析兼容，不绘制 |
 | `ws` | `--ws` | `WS` | 端口（0 关闭）或布尔值 |
 | `ws-rtf` | `--ws-rtf` | `WS_RTF` | 布尔值 |
 | `tui` | `--tui` | `TUI` | 运行终端界面；与 `overlay` 都不开时默认打开 |
@@ -131,4 +132,6 @@ tui #true                         // 默认运行模式：两个开关都不写�
 ## 错误处理
 
 配置/环境加载失败时程序在启动前以非零退出码退出，并打印带文件路径或变量名的错误。错误信息不会带出
-凭据值。未知节点、节点参数个数不对、类型不对、数值越界、`source` 不是 `web`/`official` 都是硬错误。
+凭据值。未知节点、节点参数个数不对、类型不对、`source` 不是 `web`/`official`、`project-id` 非正、
+环境变量布尔值非法都是硬错误；`size`/`fps`/`font-size`/`history`/`entry-merge`/`gift-merge` 等数值会被钳制到上表范围。
+命令行直接给出 `--cookie` 或 `--access-key-secret` 时会在 stderr 打印提示它们可见于 `ps(1)`。

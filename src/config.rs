@@ -9,6 +9,11 @@ use anyhow::{Result, anyhow, bail};
 use clap::{ArgAction, Parser};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 
+const MIN_DIMENSION: i32 = 64;
+const MAX_DIMENSION: i32 = 4096;
+const MAX_FPS: i32 = 1000;
+const MAX_MERGE_MS: i64 = 3_600_000;
+
 #[derive(Parser, Debug, Clone, Default)]
 #[command(
     name = "pw-live-danmaku",
@@ -229,7 +234,7 @@ fn apply_size(o: &mut Options, value: &str, source: &str) -> Result<()> {
     let parse_part = |s: &str| -> Result<i32> {
         s.trim()
             .parse::<i32>()
-            .map(|n| n.max(64))
+            .map(|n| n.clamp(MIN_DIMENSION, MAX_DIMENSION))
             .map_err(|_| anyhow!("{source}: size expects WxH, e.g. \"480x1080\""))
     };
     if let Some(idx) = value.find(['x', 'X', '*']) {
@@ -357,19 +362,29 @@ pub fn apply_config_text(o: &mut Options, text: &str, source: &str) -> Result<()
             "card-font-size" => {
                 o.card_font_size = as_f64(v, source, name)?.clamp(8.0, 200.0);
             }
-            "entry-merge" => o.entry_merge_ms = as_i64(v, source, name)?.max(0),
-            "gift-merge" => o.gift_merge_ms = as_i64(v, source, name)?.max(0),
+            "entry-merge" => {
+                o.entry_merge_ms = as_i64(v, source, name)?.clamp(0, MAX_MERGE_MS);
+            }
+            "gift-merge" => {
+                o.gift_merge_ms = as_i64(v, source, name)?.clamp(0, MAX_MERGE_MS);
+            }
             "node" => o.node = as_string(v, source, name)?.to_owned(),
             "desc" => o.desc = as_string(v, source, name)?.to_owned(),
             "size" => apply_size(o, as_string(v, source, name)?, source)?,
-            "fps" => o.fps = (as_i64(v, source, name)? as i32).max(1),
+            "fps" => o.fps = as_i64(v, source, name)?.clamp(1, i64::from(MAX_FPS)) as i32,
             "dump" => o.dump = as_string(v, source, name)?.to_owned(),
-            "count" => o.count = (as_i64(v, source, name)? as i32).max(0),
-            "history" => o.history_rows = (as_i64(v, source, name)? as i32).clamp(0, 20000),
+            "count" => {
+                o.count = as_i64(v, source, name)?.clamp(0, i64::from(i32::MAX)) as i32;
+            }
+            "history" => {
+                o.history_rows = as_i64(v, source, name)?.clamp(0, 20000) as i32;
+            }
             "history-file" => o.history_file = as_string(v, source, name)?.to_owned(),
             "history-label" => o.history_label = Some(as_string(v, source, name)?.to_owned()),
             "ws-rtf" => o.ws_rtf = as_bool(v, source, name)?,
-            "seconds" => o.seconds = (as_i64(v, source, name)? as i32).max(0),
+            "seconds" => {
+                o.seconds = as_i64(v, source, name)?.clamp(0, i64::from(i32::MAX)) as i32;
+            }
             "demo" => o.demo = as_bool(v, source, name)?,
             "verbose" => o.verbose = as_bool(v, source, name)?,
             _ => bail!("{source}: unknown config node '{name}'"),
@@ -470,14 +485,14 @@ pub fn apply_env(o: &mut Options) -> Result<()> {
         if n < 0 {
             bail!("PW_LIVE_DANMAKU_ENTRY_MERGE: must not be negative");
         }
-        o.entry_merge_ms = n;
+        o.entry_merge_ms = n.min(MAX_MERGE_MS);
     }
     if let Some(v) = env_str("GIFT_MERGE") {
         let n = env_i64("GIFT_MERGE", &v)?;
         if n < 0 {
             bail!("PW_LIVE_DANMAKU_GIFT_MERGE: must not be negative");
         }
-        o.gift_merge_ms = n;
+        o.gift_merge_ms = n.min(MAX_MERGE_MS);
     }
     if let Some(v) = env_str("NODE") {
         o.node = v;
@@ -489,13 +504,13 @@ pub fn apply_env(o: &mut Options) -> Result<()> {
         apply_size(o, &v, "environment")?;
     }
     if let Some(v) = env_str("FPS") {
-        o.fps = env_i64("FPS", &v)?.clamp(1, i32::MAX as i64) as i32;
+        o.fps = env_i64("FPS", &v)?.clamp(1, i64::from(MAX_FPS)) as i32;
     }
     if let Some(v) = env_str("DUMP") {
         o.dump = v;
     }
     if let Some(v) = env_str("COUNT") {
-        o.count = env_i64("COUNT", &v)?.max(0) as i32;
+        o.count = env_i64("COUNT", &v)?.clamp(0, i64::from(i32::MAX)) as i32;
     }
     if let Some(v) = env_str("HISTORY") {
         o.history_rows = env_i64("HISTORY", &v)?.clamp(0, 20000) as i32;
@@ -537,7 +552,7 @@ pub fn apply_env(o: &mut Options) -> Result<()> {
         o.max_messages = env_i64("MAX_MESSAGES", &v)?.max(1) as usize;
     }
     if let Some(v) = env_str("SECONDS") {
-        o.seconds = env_i64("SECONDS", &v)?.max(0) as i32;
+        o.seconds = env_i64("SECONDS", &v)?.clamp(0, i64::from(i32::MAX)) as i32;
     }
     if let Some(v) = env_str("DEMO") {
         o.demo = env_bool("DEMO", &v)?;
@@ -598,10 +613,10 @@ pub fn apply_cli(o: &mut Options, cli: &Cli) -> Result<()> {
         o.font_files = cli.font_file.clone();
     }
     if let Some(v) = cli.entry_merge {
-        o.entry_merge_ms = v.max(0);
+        o.entry_merge_ms = v.clamp(0, MAX_MERGE_MS);
     }
     if let Some(v) = cli.gift_merge {
-        o.gift_merge_ms = v.max(0);
+        o.gift_merge_ms = v.clamp(0, MAX_MERGE_MS);
     }
     if let Some(v) = &cli.node {
         o.node = v.clone();
@@ -613,13 +628,13 @@ pub fn apply_cli(o: &mut Options, cli: &Cli) -> Result<()> {
         apply_size(o, v, "argument")?;
     }
     if let Some(v) = cli.fps {
-        o.fps = v.max(1);
+        o.fps = v.clamp(1, MAX_FPS);
     }
     if let Some(v) = &cli.dump {
         o.dump = v.clone();
     }
     if let Some(v) = cli.count {
-        o.count = v.max(0);
+        o.count = v.clamp(0, i32::MAX);
     }
     if let Some(v) = cli.history {
         o.history_rows = v.clamp(0, 20000);
@@ -637,7 +652,7 @@ pub fn apply_cli(o: &mut Options, cli: &Cli) -> Result<()> {
         o.ws_rtf = true;
     }
     if let Some(v) = cli.seconds {
-        o.seconds = v.max(0);
+        o.seconds = v.clamp(0, i32::MAX);
     }
     if cli.demo {
         o.demo = true;
@@ -664,7 +679,12 @@ pub fn load(cli: &Cli) -> Result<Options> {
     let mut o = Options::default();
     let explicit = cli.config.clone().or_else(|| env_str("CONFIG"));
     let (path, must_exist) = match explicit {
-        Some(p) => (p, true),
+        Some(p) => {
+            if p.is_empty() {
+                bail!("--config / PW_LIVE_DANMAKU_CONFIG: path must not be empty");
+            }
+            (p, true)
+        }
         None => (default_config_path(), false),
     };
     if !path.is_empty() {
@@ -673,6 +693,14 @@ pub fn load(cli: &Cli) -> Result<Options> {
     }
     apply_env(&mut o)?;
     apply_cli(&mut o, cli)?;
+    if cli.cookie.is_some() {
+        eprintln!("[warn] --cookie is visible in ps(1); prefer --cookie-file");
+    }
+    if cli.access_key_secret.is_some() {
+        eprintln!(
+            "[warn] --access-key-secret is visible in ps(1); prefer the config file or environment"
+        );
+    }
     // TUI-centric default; --overlay alone means overlay only, both flags mean both.
     if !o.tui && !o.overlay {
         o.tui = true;
@@ -699,7 +727,7 @@ pub fn load(cli: &Cli) -> Result<Options> {
     if !o.cookie.is_empty() && !o.cookie_file.is_empty() {
         bail!("--cookie and --cookie-file are mutually exclusive");
     }
-    if !o.cookie_file.is_empty() {
+    if o.source != "official" && !o.cookie_file.is_empty() {
         let path = expand_tilde(&o.cookie_file);
         match fs::read_to_string(&path) {
             Ok(mut text) => {
@@ -718,3 +746,25 @@ pub fn load(cli: &Cli) -> Result<Options> {
     Ok(o)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_size_and_fps_are_bounded() {
+        let mut o = Options::default();
+        apply_config_text(
+            &mut o,
+            "size \"999999x1\"\nfps 999999\ncount 9999999999999\nentry-merge 999999999999\ngift-merge 999999999999\n",
+            "test",
+        )
+        .unwrap();
+        assert_eq!(o.width, MAX_DIMENSION);
+        assert_eq!(o.height, MIN_DIMENSION);
+        assert_eq!(o.fps, MAX_FPS);
+        assert_eq!(o.count, i32::MAX);
+        assert_eq!(o.entry_merge_ms, MAX_MERGE_MS);
+        assert_eq!(o.gift_merge_ms, MAX_MERGE_MS);
+    }
+}

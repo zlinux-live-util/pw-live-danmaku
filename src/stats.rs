@@ -311,14 +311,15 @@ fn scan_submessages<'a>(bytes: &'a [u8], target: i32) -> Vec<&'a [u8]> {
             }
             2 => {
                 let Some(n) = read_varint(&mut i) else { break };
-                let n = n as usize;
-                if i + n > bytes.len() {
+                let Ok(n) = usize::try_from(n) else { break };
+                let Some(end) = i.checked_add(n) else { break };
+                if end > bytes.len() {
                     break;
                 }
                 if field == target {
-                    out.push(&bytes[i..i + n]);
+                    out.push(&bytes[i..end]);
                 }
-                i += n;
+                i = end;
             }
             5 => {
                 if i + 4 > bytes.len() {
@@ -350,3 +351,27 @@ fn base64_decode(s: &str) -> Vec<u8> {
         .unwrap_or_default()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_submessages_rejects_huge_length() {
+        let mut bytes = vec![0x1a];
+        bytes.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
+        assert!(scan_submessages(&bytes, 3).is_empty());
+    }
+
+    #[test]
+    fn parse_live_page_extracts_neptune_stats() {
+        let html = r#"<html><script>window.__NEPTUNE_IS_MY_WAIFU__={"roomInfoRes":{"data":{"room_info":{"online":12},"watched_show":{"num":34},"room_rank_info":{"user_rank_entry":{"user_contribution_rank_entry":{"count":56,"item":[{"name":"a","rank":2,"score":1},{"name":"b","rank":1,"score":"789","uid":9}]}}}}}}</script></html>"#;
+        let stats = parse_live_page(html).unwrap();
+        assert_eq!(stats.online, Some(12));
+        assert_eq!(stats.watched, Some(34));
+        assert_eq!(stats.audience, Some(56));
+        let rank = stats.rank1.unwrap();
+        assert_eq!(rank.name, "b");
+        assert_eq!(rank.score, 789);
+    }
+}

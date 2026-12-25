@@ -48,8 +48,11 @@ struct App {
     status: String,
     stats: RoomStats,
     messages: VecDeque<Line>,
+    message_ids: VecDeque<u64>,
+    next_message_id: u64,
+    wrapped: VecDeque<(u64, Vec<TextLine<'static>>)>,
+    wrapped_width: usize,
     max_messages: usize,
-    rtf: bool,
     images_enabled: bool,
     protocol_label: String,
     worker: Option<ImageWorker>,
@@ -72,8 +75,11 @@ impl App {
             status: "starting…".into(),
             stats: RoomStats::default(),
             messages: VecDeque::new(),
+            message_ids: VecDeque::new(),
+            next_message_id: 0,
+            wrapped: VecDeque::new(),
+            wrapped_width: 0,
             max_messages: opts.max_messages.max(1),
-            rtf: false,
             images_enabled: false,
             protocol_label: "off".into(),
             worker: None,
@@ -94,14 +100,31 @@ impl App {
     }
 
     fn poll_events(&mut self) {
+        let mut evicted_avatars = Vec::new();
         while let Ok(msg) = self.rx.try_recv() {
             let line = crate::wire::to_line(&msg);
             let avatar = line.avatar().to_owned();
+            let id = self.next_message_id;
+            self.next_message_id = self.next_message_id.wrapping_add(1);
             self.messages.push_back(line);
+            self.message_ids.push_back(id);
             while self.messages.len() > self.max_messages {
-                self.messages.pop_front();
+                if let Some(old) = self.messages.pop_front() {
+                    evicted_avatars.push(old.avatar().to_owned());
+                }
+                self.message_ids.pop_front();
             }
             self.request_avatar(&avatar);
+        }
+        // Evict avatar state for rows that scrolled out of the window, unless another visible
+        // row still references the same URL.
+        for old in evicted_avatars.drain(..) {
+            if !old.is_empty() && !self.messages.iter().any(|line| line.avatar() == old.as_str()) {
+                self.avatars.remove(&old);
+                if let Some(worker) = self.worker.as_mut() {
+                    worker.forget(&old);
+                }
+            }
         }
         if let Ok(state) = self.shared.lock() {
             self.connected = state.connected;
@@ -117,12 +140,12 @@ impl App {
         if url.is_empty() || !self.images_enabled || self.avatars.contains_key(url) {
             return;
         }
-        if self.worker.is_none() {
-            return;
-        }
-        self.avatars.insert(url.to_owned(), AvatarState::Loading);
-        if let Some(worker) = self.worker.as_mut() {
-            worker.request(url);
+        let accepted = self
+            .worker
+            .as_mut()
+            .is_some_and(|worker| worker.request(url));
+        if accepted {
+            self.avatars.insert(url.to_owned(), AvatarState::Loading);
         }
     }
 
@@ -148,12 +171,21 @@ impl App {
                 ready.push(result);
             }
         }
+        let got_any = !ready.is_empty();
         for (url, result) in ready {
+            if !self.avatars.contains_key(&url) {
+                // The row scrolled away or was cleared while the fetch was in flight.
+                continue;
+            }
             let state = match result {
                 Ok(protocol) => AvatarState::Ready(protocol),
                 Err(_) => AvatarState::Failed,
             };
             self.avatars.insert(url, state);
+        }
+        if got_any {
+            // A queue slot just freed up; retry rows that were skipped while the queue was full.
+            self.request_missing_avatars();
         }
     }
 
@@ -209,6 +241,12 @@ impl App {
             }
             KeyCode::Char('c') => {
                 self.messages.clear();
+                self.message_ids.clear();
+                self.wrapped.clear();
+                self.avatars.clear();
+                if let Some(worker) = self.worker.as_mut() {
+                    worker.forget_all();
+                }
                 self.follow_bottom = true;
                 self.view_top = 0;
             }
@@ -429,15 +467,36 @@ fn draw_messages(frame: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let gap = if avatar_cols > 0 { AVATAR_GAP } else { 0 };
     let text_width = area.width.saturating_sub(avatar_cols + gap).max(1) as usize;
 
-    let mut blocks: Vec<(Vec<TextLine<'static>>, &Line)> = Vec::with_capacity(app.messages.len());
-    let mut total = 0usize;
-    for line in &app.messages {
-        let spans = render::build_spans(line, app.rtf);
-        let wrapped = render::wrap_spans(&spans, text_width);
-        total += wrapped.len();
-        blocks.push((wrapped, line));
+    // Wrapped rows are cached across frames; only messages that entered/left the window or a
+    // terminal resize cause a re-wrap.
+    if app.wrapped_width != text_width {
+        app.wrapped.clear();
+        app.wrapped_width = text_width;
+    }
+    loop {
+        match (
+            app.wrapped.front().map(|(id, _)| *id),
+            app.message_ids.front().copied(),
+        ) {
+            (Some(cached), Some(current)) if cached == current => break,
+            (Some(_), _) => {
+                app.wrapped.pop_front();
+            }
+            (None, _) => break,
+        }
+    }
+    while app.wrapped.len() > app.messages.len() {
+        app.wrapped.pop_back();
+    }
+    let missing_start = app.wrapped.len();
+    for i in missing_start..app.messages.len() {
+        let id = app.message_ids[i];
+        let spans = render::build_spans(&app.messages[i], false);
+        let lines = render::wrap_spans(&spans, text_width);
+        app.wrapped.push_back((id, lines));
     }
 
+    let total: usize = app.wrapped.iter().map(|(_, lines)| lines.len()).sum();
     let viewport = area.height as usize;
     let max_top = total.saturating_sub(viewport);
     if app.follow_bottom {
@@ -459,7 +518,7 @@ fn draw_messages(frame: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let text_x = area.x + avatar_cols + gap;
 
     let mut cursor = 0usize;
-    for (lines, line) in &blocks {
+    for (idx, (_, lines)) in app.wrapped.iter().enumerate() {
         let height = lines.len();
         let block_start = cursor;
         let block_end = cursor + height;
@@ -472,6 +531,7 @@ fn draw_messages(frame: &mut ratatui::Frame, app: &mut App, area: Rect) {
         }
         let first = block_start.max(start);
         let last = block_end.min(end);
+        let line = &app.messages[idx];
         for abs in first..last {
             let line_idx = abs - block_start;
             let y = y0 + (abs - start) as u16;

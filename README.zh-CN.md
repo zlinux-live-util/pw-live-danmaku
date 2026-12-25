@@ -149,7 +149,7 @@ websocat ws://127.0.0.1:7789/           # 配置或参数里打开了 ws 时
 | `--font NAME`、`--font-size N`、`--card-font-size N`、`--font-file PATH` | | 字体（回退链、像素字号、额外字体文件） |
 | `--entry-merge MS` / `--gift-merge MS` | `5000` / `3000` | 合并窗口毫秒，`0` 关闭 |
 | `--history N` | `0` | 保存并恢复到窗口的历史行数 |
-| `--history-file PATH`、`--history-label TEXT` | | 历史路径与分隔文字 |
+| `--history-file PATH`、`--history-label TEXT` | | 历史路径与旧版分隔文字（仅解析兼容，当前不绘制） |
 | `--ws [PORT]` / `--ws-rtf` | 关 / 关 | 本机 `127.0.0.1` WebSocket 推送（默认端口 `8765`）与富文本模式 |
 | `--demo` | | 固定示例弹幕，不联网 |
 | `--dump FILE` | | 渲染一帧 PNG 后退出 |
